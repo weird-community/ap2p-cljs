@@ -528,7 +528,166 @@
 (defn- mbx-state [m]
   (if (instance? MailboxHandle m) (.-state ^MailboxHandle m) m))
 
-(defn make-mailbox [{:keys [base-url endpoints config secret rotation host-header origin-header token proxy revocations poll-timeout-ms]}]
+(deftype MailboxToken [token expires-at-ms room]
+  IPrintWithWriter
+  (-pr-writer [_ writer _]
+    (-write writer "#<ap2p/mailbox-token <redacted>>"))
+  Object
+  (toString [_] "#<ap2p/mailbox-token <redacted>>")
+  (toJSON [_] "<redacted>"))
+
+(defn- has-ctl? [s]
+  (boolean (re-find #"[\x00-\x1f\x7f]" (str s))))
+
+(defn- provider-cache-key [provider base-url room]
+  (let [norm (str/replace (str base-url) #"/+$" "")]
+    (if (and (:scope-to-room? provider) (not (str/blank? room)))
+      (str norm "|" room)
+      (str norm "|*"))))
+
+(deftype RedactedProvider [cfg label]
+  ILookup
+  (-lookup [_ k] (get cfg k))
+  (-lookup [_ k not-found] (get cfg k not-found))
+  IPrintWithWriter
+  (-pr-writer [_ writer _]
+    (-write writer (str "#<" label " <redacted>>")))
+  Object
+  (toString [_] (str "#<" label " <redacted>>"))
+  (toJSON [_] "<redacted>"))
+
+(defn open-mint-token-provider [{:keys [origin-header host-header proxy ttl-seconds scope-to-room? renew-before-seconds now-ms]}]
+  (RedactedProvider.
+    {:kind :open-mint
+     :origin-header origin-header
+     :host-header host-header
+     :proxy proxy
+     :ttl-seconds ttl-seconds
+     :scope-to-room? (boolean scope-to-room?)
+     :renew-before-ms (* 1000 (max 0 (or renew-before-seconds 300)))
+     :now-ms (or now-ms #(js/Date.now))
+     :cache (atom {})
+     :inflight (atom {})}
+    "ap2p/mailbox-token-provider"))
+
+(defn custom-token-provider [{:keys [fetcher scope-to-room? renew-before-seconds now-ms]}]
+  (RedactedProvider.
+    {:kind :custom
+     :fetcher fetcher
+     :scope-to-room? (boolean scope-to-room?)
+     :renew-before-ms (* 1000 (max 0 (or renew-before-seconds 30)))
+     :now-ms (or now-ms #(js/Date.now))
+     :cache (atom {})
+     :inflight (atom {})}
+    "ap2p/mailbox-token-provider"))
+
+(defn mbx-provider-invalidate! [provider base-url room failed-token]
+  (let [k (provider-cache-key provider base-url room)]
+    (swap! (:cache provider)
+           (fn [m]
+             (let [^MailboxToken cur (get m k)]
+               (if (and (some? failed-token) cur (not= (.-token cur) failed-token))
+                 m
+                 (dissoc m k)))))
+    nil))
+
+(defn mbx-provider-token! [provider base-url room]
+  (let [out (chan 1)
+        norm (str/replace (str base-url) #"/+$" "")
+        k (provider-cache-key provider norm room)
+        now ((:now-ms provider))
+        ^MailboxToken cached (get @(:cache provider) k)]
+    (cond
+      (and (= :open-mint (:kind provider)) (onion-url? norm) (nil? (:proxy provider)))
+      (do (put! out {:error ".onion mailbox-credentials endpoint requires :proxy"})
+          (close! out)
+          out)
+
+      (and cached (> (- (.-expires_at_ms cached) now) (:renew-before-ms provider)))
+      (do (put! out {:token (.-token cached) :mailbox-token cached})
+          (close! out)
+          out)
+
+      (contains? @(:inflight provider) k)
+      (do (swap! (:inflight provider) update k conj out)
+          out)
+
+      :else
+      (do
+        (swap! (:inflight provider) assoc k [out])
+        (a/go
+          (let [result
+                (try
+                  (if (= :custom (:kind provider))
+                    (let [req-room (when (:scope-to-room? provider) room)
+                          r (a/<! ((:fetcher provider) norm req-room))]
+                      (if (:error r)
+                        r
+                        (let [tok (if (instance? MailboxToken r)
+                                    r
+                                    (MailboxToken. (:token r) (or (:expires-at-ms r) (+ ((:now-ms provider)) 3600000)) (:room r)))]
+                          (swap! (:cache provider) assoc k tok)
+                          {:token (.-token tok) :mailbox-token tok})))
+                    (let [query (cond-> []
+                                  (and (:scope-to-room? provider) (not (str/blank? room)))
+                                  (conj (str "room=" (pct-encode room)))
+                                  (some? (:ttl-seconds provider))
+                                  (conj (str "ttl=" (:ttl-seconds provider))))
+                          url (str norm "/mailbox-credentials" (when (seq query) (str "?" (str/join "&" query))))
+                          hdrs (cond-> {}
+                                 (:host-header provider) (assoc "Host" (:host-header provider))
+                                 (:origin-header provider) (assoc "Origin" (:origin-header provider)))
+                          r (a/<! (http-request! "GET" url hdrs nil (:proxy provider) 65536 mbx-meta-timeout-ms))]
+                      (cond
+                        (:error r) r
+                        (not (and (<= 200 (:status r)) (< (:status r) 300)))
+                        {:error (str "mailbox-credentials status " (:status r))}
+                        :else
+                        (let [parsed (w/parse-json-raw (w/vec->utf8 (:body r)))
+                              tok (get parsed "token")]
+                          (if (or (not (string? tok)) (str/blank? tok) (has-ctl? tok))
+                            {:error "mailbox-credentials missing or invalid token"}
+                            (let [exp-raw (get parsed "expires_at")
+                                  exp-ms (if (and (number? exp-raw) (js/Number.isFinite exp-raw))
+                                           (* exp-raw 1000)
+                                           (let [rt (or (get parsed "ttl") (get parsed "ttl_s") 3600)
+                                                 ttl (if (and (number? rt) (pos? rt)) (min rt 86400) 3600)]
+                                             (+ ((:now-ms provider)) (* ttl 1000))))
+                                  mt (MailboxToken. tok exp-ms (get parsed "room"))]
+                              (swap! (:cache provider) assoc k mt)
+                              {:token tok :mailbox-token mt}))))))
+                  (catch :default e
+                    {:error (ex-message e)}))
+                waiters (get @(:inflight provider) k [])]
+            (swap! (:inflight provider) dissoc k)
+            (doseq [wch waiters]
+              (put! wch result)
+              (close! wch))))
+        out))))
+
+(defn- normalize-dec-seq [s label]
+  (let [d (str/trim (str s))]
+    (when-not (re-matches #"[0-9]+" d)
+      (throw (ex-info (str label " must be an unsigned decimal integer string") {:error :invalid-seq})))
+    (let [t (str/replace d #"^0+" "")]
+      (if (empty? t) "0" t))))
+
+(defn- value->envelope [ep-idx bucket seq-str value]
+  (let [kind (if (map? value) (get value "kind" "msg") "msg")
+        id (when (map? value) (get value "id"))
+        ts (when (map? value) (or (get value "ts") (get value "timestamp_ms")))
+        bin (when (and (= kind "bin") (map? value) (string? (get value "d")))
+              (try (w/b64->vec (get value "d")) (catch :default _ nil)))]
+    {:endpoint-index ep-idx
+     :bucket bucket
+     :seq seq-str
+     :id id
+     :timestamp-ms ts
+     :kind kind
+     :payload value
+     :binary-data bin}))
+
+(defn make-mailbox [{:keys [base-url endpoints config secret rotation host-header origin-header token token-provider cursors-json proxy revocations poll-timeout-ms]}]
   (let [multi? (> (count endpoints) 1)
         raw-eps (if (seq endpoints)
                   (mapv (fn [ep]
@@ -536,6 +695,7 @@
                            :host-header (if multi? (:host-header ep) (or (:host-header ep) host-header))
                            :origin-header (or (:origin-header ep) origin-header)
                            :proxy (or (:proxy ep) proxy)
+                           :token-provider (or (:token-provider ep) token-provider)
                            :token (if multi? (:token ep) (or (:token ep) token))})
                         endpoints)
                   (when base-url
@@ -543,6 +703,7 @@
                       :host-header host-header
                       :origin-header origin-header
                       :proxy proxy
+                      :token-provider token-provider
                       :token token}]))]
     (when (empty? raw-eps)
       (throw (ex-info "at least one mailbox endpoint is required" {:error :invalid-config})))
@@ -554,59 +715,95 @@
           (throw (ex-info ".onion mailbox endpoint requires :proxy" {:error :invalid-config})))
         (when (and any-proxy? (nil? (:proxy ep)))
           (throw (ex-info "cannot mix proxied and direct mailbox endpoints" {:error :invalid-config})))
+        (when-let [prov (:token-provider ep)]
+          (when (and (= :open-mint (:kind prov)) (not= (:proxy prov) (:proxy ep)))
+            (throw (ex-info "token provider proxy configuration must match mailbox endpoint proxy" {:error :invalid-config}))))
         (when (and (not (node?)) (or (:proxy ep) (:host-header ep) (:origin-header ep)))
           (throw (ex-info "proxy, host-header, and origin-header require Node.js runtime" {:error :unsupported})))))
-    (MailboxHandle.
-     {:config config
-      :revocations revocations
-      :poll-timeout-ms (if (and (number? poll-timeout-ms) (pos? poll-timeout-ms))
-                         (max 50 poll-timeout-ms)
-                         mbx-poll-timeout-ms)
-      :endpoints (vec (map-indexed
-                       (fn [idx ep]
-                         (let [tok (:token ep)]
-                           (assoc ep
-                                  :id (str idx ":" (:base-url ep))
-                                  :token (atom tok)
-                                  :page-limit (atom mbx-default-page-limit)
-                                  :token-expires-ms (atom (if (and (string? tok) (not (str/blank? tok))) js/Infinity 0)))))
-                       raw-eps))
-      :engine (w/make-mailbox-engine config secret (or rotation {:mode :daily-utc :lookback-days 7}))})))
+    (let [eng (w/make-mailbox-engine config secret (or rotation {:mode :daily-utc :lookback-days 7}))]
+      (when cursors-json
+        (w/mbx-import-cursors-json! eng cursors-json))
+      (MailboxHandle.
+       {:config config
+        :revocations revocations
+        :poll-timeout-ms (if (and (number? poll-timeout-ms) (pos? poll-timeout-ms))
+                           (max 50 poll-timeout-ms)
+                           mbx-poll-timeout-ms)
+        :endpoints (vec (map-indexed
+                         (fn [idx ep]
+                           (let [tok (:token ep)]
+                             (assoc ep
+                                    :index idx
+                                    :id (str idx ":" (:base-url ep))
+                                    :token (atom tok)
+                                    :page-limit (atom mbx-default-page-limit)
+                                    :token-expires-ms (atom (if (and (string? tok) (not (str/blank? tok))) js/Infinity 0)))))
+                         raw-eps))
+        :engine eng}))))
 
-(defn- mbx-ensure-token [ep]
-  (let [out (chan 1)
-        now-ms (js/Date.now)]
-    (if-let [t (let [cur @(:token ep)]
-                 (when (and (string? cur)
-                            (not (str/blank? cur))
-                            (< (+ now-ms 30000) @(:token-expires-ms ep)))
-                   cur))]
-      (do (put! out {:token t}) (close! out))
-      (let [url (str (:base-url ep) "/mailbox-credentials")
-            hdrs (cond-> {}
-                   (:host-header ep) (assoc "Host" (:host-header ep))
-                   (:origin-header ep) (assoc "Origin" (:origin-header ep)))]
-        (a/go
-          (try
-            (let [r (a/<! (http-request! "GET" url hdrs nil (:proxy ep) 65536 mbx-meta-timeout-ms))]
-              (cond
-                (:error r) (put! out r)
-                (not= 200 (:status r)) (put! out {:error (str "mailbox-credentials status " (:status r))})
-                :else
-                (let [parsed (w/parse-json-raw (w/vec->utf8 (:body r)))
-                      tok (get parsed "token")
-                      raw-ttl (or (get parsed "ttl") (get parsed "ttl_s"))
-                      ttl (if (and (number? raw-ttl) (pos? raw-ttl)) raw-ttl 3600)]
-                  (if (or (not (string? tok)) (str/blank? tok))
-                    (put! out {:error "mailbox-credentials missing or empty token"})
-                    (do
-                      (reset! (:token ep) tok)
-                      (reset! (:token-expires-ms ep) (+ (js/Date.now) (* ttl 1000)))
-                      (put! out {:token tok}))))))
-            (catch :default e
-              (put! out {:error (ex-message e)})))
-          (close! out))))
-    out))
+(defn mbx-export-cursors-json [mbx-h]
+  (w/mbx-export-cursors-json (:engine (mbx-state mbx-h))))
+
+(defn mbx-import-cursors-json! [mbx-h cursors-json]
+  (w/mbx-import-cursors-json! (:engine (mbx-state mbx-h)) cursors-json))
+
+(defn mbx-set-cursor! [mbx-h bucket seq-dec endpoint-index]
+  (let [mbx (mbx-state mbx-h)
+        ep (nth (:endpoints mbx) (or endpoint-index 0) nil)]
+    (when-not ep (throw (ex-info (str "invalid endpoint index: " endpoint-index) {:error :invalid-endpoint})))
+    (w/mbx-set-cursor-for! (:engine mbx) (:id ep) bucket seq-dec)))
+
+(defn mbx-active-buckets [mbx-h now-unix-s endpoint-index]
+  (let [mbx (mbx-state mbx-h)
+        ep (nth (:endpoints mbx) (or endpoint-index 0) nil)]
+    (when-not ep (throw (ex-info (str "invalid endpoint index: " endpoint-index) {:error :invalid-endpoint})))
+    (mapv :bucket (w/mbx-poll-targets-for (:engine mbx) (:id ep) (or now-unix-s (js/Math.floor (/ (js/Date.now) 1000)))))))
+
+(defn- mbx-ensure-token
+  ([ep] (mbx-ensure-token ep nil))
+  ([ep room]
+   (if-let [prov (:token-provider ep)]
+     (mbx-provider-token! prov (:base-url ep) room)
+     (let [out (chan 1)
+           now-ms (js/Date.now)]
+       (if-let [t (let [cur @(:token ep)]
+                    (when (and (string? cur)
+                               (not (str/blank? cur))
+                               (< (+ now-ms 30000) @(:token-expires-ms ep)))
+                      cur))]
+         (do (put! out {:token t}) (close! out))
+         (let [url (str (:base-url ep) "/mailbox-credentials")
+               hdrs (cond-> {}
+                      (:host-header ep) (assoc "Host" (:host-header ep))
+                      (:origin-header ep) (assoc "Origin" (:origin-header ep)))]
+           (a/go
+             (try
+               (let [r (a/<! (http-request! "GET" url hdrs nil (:proxy ep) 65536 mbx-meta-timeout-ms))]
+                 (cond
+                   (:error r) (put! out r)
+                   (not= 200 (:status r)) (put! out {:error (str "mailbox-credentials status " (:status r))})
+                   :else
+                   (let [parsed (w/parse-json-raw (w/vec->utf8 (:body r)))
+                         tok (get parsed "token")
+                         raw-ttl (or (get parsed "ttl") (get parsed "ttl_s"))
+                         ttl (if (and (number? raw-ttl) (pos? raw-ttl)) raw-ttl 3600)]
+                     (if (or (not (string? tok)) (str/blank? tok))
+                       (put! out {:error "mailbox-credentials missing or empty token"})
+                       (do
+                         (reset! (:token ep) tok)
+                         (reset! (:token-expires-ms ep) (+ (js/Date.now) (* ttl 1000)))
+                         (put! out {:token tok}))))))
+               (catch :default e
+                 (put! out {:error (ex-message e)})))
+             (close! out))))
+       out))))
+
+(defn- mbx-invalidate-token! [ep room failed-tok]
+  (if-let [prov (:token-provider ep)]
+    (mbx-provider-invalidate! prov (:base-url ep) room failed-tok)
+    (when (and (= @(:token ep) failed-tok) (not= @(:token-expires-ms ep) js/Infinity))
+      (reset! (:token ep) nil)
+      (reset! (:token-expires-ms ep) 0))))
 
 (defn- mbx-deposit-inner [mbx-h inner-json]
   (let [mbx (mbx-state mbx-h)
@@ -617,18 +814,24 @@
         (let [dep (w/mbx-build-deposit (:engine mbx) now-s inner-json)
               chs (mapv (fn [ep]
                           (a/go
-                            (let [tr (a/<! (mbx-ensure-token ep))]
-                              (if (:error tr)
-                                {:error (:error tr)}
-                                (let [hdrs (cond-> {"Authorization" (str "Bearer " (:token tr))}
-                                             (:host-header ep) (assoc "Host" (:host-header ep))
-                                             (:origin-header ep) (assoc "Origin" (:origin-header ep)))
-                                      url (str (:base-url ep) "/mailbox/v1/rooms/" (pct-encode (:mailbox-room-id dep)) "/messages")
-                                      r (a/<! (http-request! "POST" url hdrs (:blob dep) (:proxy ep) max-http-bytes (mbx-deposit-timeout-ms (count (:blob dep)))))]
-                                  (if (or (:error r) (not (#{200 201} (:status r))))
-                                    {:error (or (:error r) (str "deposit status " (:status r)))}
-                                    (let [parsed (try (w/parse-json-raw (w/vec->utf8 (:body r))) (catch :default _ {}))]
-                                      {:seq (get parsed "seq" "0")})))))))
+                            (loop [attempt 0]
+                              (let [tr (a/<! (mbx-ensure-token ep (:mailbox-room-id dep)))]
+                                (if (:error tr)
+                                  {:error (:error tr)}
+                                  (let [hdrs (cond-> {"Authorization" (str "Bearer " (:token tr))}
+                                               (:host-header ep) (assoc "Host" (:host-header ep))
+                                               (:origin-header ep) (assoc "Origin" (:origin-header ep)))
+                                        url (str (:base-url ep) "/mailbox/v1/rooms/" (pct-encode (:mailbox-room-id dep)) "/messages")
+                                        r (a/<! (http-request! "POST" url hdrs (:blob dep) (:proxy ep) max-http-bytes (mbx-deposit-timeout-ms (count (:blob dep)))))]
+                                    (cond
+                                      (and (= 401 (:status r)) (zero? attempt))
+                                      (do (mbx-invalidate-token! ep (:mailbox-room-id dep) (:token tr))
+                                          (recur 1))
+                                      (or (:error r) (not (#{200 201} (:status r))))
+                                      {:error (or (:error r) (str "deposit status " (:status r)))}
+                                      :else
+                                      (let [parsed (try (w/parse-json-raw (w/vec->utf8 (:body r))) (catch :default _ {}))]
+                                        {:seq (get parsed "seq" "0")}))))))))
                         (:endpoints mbx))
               first-seq (atom nil)
               last-err (atom nil)]
@@ -655,7 +858,7 @@
 (defn mbx-deposit-revocation! [mbx tombstone]
   (mbx-deposit-inner mbx (w/json-str {"kind" "revoke" "tombstone" tombstone})))
 
-(defn mbx-poll! [mbx-h]
+(defn- mbx-poll-messages-inner! [mbx-h allow-partial?]
   (let [mbx (mbx-state mbx-h)
         out (chan 1)
         now-s (js/Math.floor (/ (js/Date.now) 1000))
@@ -665,29 +868,29 @@
             first-err (atom nil)
             healthy (atom 0)]
         (try
-          ;; Snapshot targets first, then fetch all endpoints concurrently.
           (let [jobs (mapv (fn [ep]
                              (let [targets (w/mbx-poll-targets-for (:engine mbx) (:id ep) now-s)]
                                (a/go
-                                 (let [tr (a/<! (mbx-ensure-token ep))]
-                                   (if (:error tr)
-                                     {:ep-id (:id ep) :batches [] :ok? false :err (:error tr)}
-                                     (let [tok (:token tr)
-                                           batches (atom [])
-                                           ep-ok? (atom true)
-                                           ep-err (atom nil)]
-                                       (loop [ts targets]
-                                         (when-let [t (first ts)]
-                                           (let [hdrs (cond-> {"Authorization" (str "Bearer " tok)}
-                                                        (:host-header ep) (assoc "Host" (:host-header ep))
-                                                        (:origin-header ep) (assoc "Origin" (:origin-header ep)))
-                                                 res (a/<! (a/go
-                                                             (loop [cursor (:after-seq t)
-                                                                    oldest nil
-                                                                    acc []
-                                                                    bucket-bytes 0
-                                                                    pages 0]
-                                                               (let [lim (max mbx-slow-page-limit @(:page-limit ep))
+                                 (let [batches (atom [])
+                                       ep-ok? (atom true)
+                                       ep-err (atom nil)]
+                                   (loop [ts targets]
+                                     (when-let [t (first ts)]
+                                       (let [res (a/<! (a/go
+                                                         (loop [cursor (:after-seq t)
+                                                                oldest nil
+                                                                acc []
+                                                                bucket-bytes 0
+                                                                pages 0
+                                                                auth-retried? false]
+                                                           (let [tr (a/<! (mbx-ensure-token ep (:mailbox-room-id t)))]
+                                                             (if (:error tr)
+                                                               {:ok? false :err (:error tr)}
+                                                               (let [tok (:token tr)
+                                                                     hdrs (cond-> {"Authorization" (str "Bearer " tok)}
+                                                                            (:host-header ep) (assoc "Host" (:host-header ep))
+                                                                            (:origin-header ep) (assoc "Origin" (:origin-header ep)))
+                                                                     lim (max mbx-slow-page-limit @(:page-limit ep))
                                                                      url (str (:base-url ep) "/mailbox/v1/rooms/" (pct-encode (:mailbox-room-id t))
                                                                               "/messages?after=" (pct-encode cursor) "&limit=" lim)
                                                                      r (a/<! (http-request! "GET" url hdrs nil (:proxy ep) max-http-bytes (:poll-timeout-ms mbx)))]
@@ -696,7 +899,11 @@
                                                                         (or (#{408 504} (:status r))
                                                                             (timeout-error? (:error r))))
                                                                    (do (reset! (:page-limit ep) mbx-slow-page-limit)
-                                                                       (recur cursor oldest acc bucket-bytes pages))
+                                                                       (recur cursor oldest acc bucket-bytes pages auth-retried?))
+
+                                                                   (and (= 401 (:status r)) (not auth-retried?))
+                                                                   (do (mbx-invalidate-token! ep (:mailbox-room-id t) tok)
+                                                                       (recur cursor oldest acc bucket-bytes pages true))
 
                                                                    (= 404 (:status r))
                                                                    {:ok? true :oldest-seq oldest :items acc}
@@ -732,35 +939,38 @@
                                                                              has-more? (boolean (get parsed "has_more"))
                                                                              pages' (inc pages)]
                                                                          (if (and has-more? max-s (< pages' mbx-max-pages-per-bucket) (< next-bytes 16777216) (js* "(~{} > ~{})" max-n cur-num))
-                                                                           (recur max-s next-oldest next-acc next-bytes pages')
-                                                                           {:ok? true :oldest-seq next-oldest :items next-acc})))))))))]
-                                             (if (:ok? res)
-                                               (do
-                                                 (when (or (seq (:items res)) (some? (:oldest-seq res)))
-                                                   (swap! batches conj {:bucket (:bucket t)
-                                                                        :oldest-seq (:oldest-seq res)
-                                                                        :items (:items res)}))
-                                                 (recur (next ts)))
-                                               (do
-                                                 (reset! ep-ok? false)
-                                                 (reset! ep-err (:err res)))))))
-                                       {:ep-id (:id ep) :batches @batches :ok? @ep-ok? :err @ep-err}))))))
+                                                                           (recur max-s next-oldest next-acc next-bytes pages' auth-retried?)
+                                                                           {:ok? true :oldest-seq next-oldest :items next-acc})))))))))))]
+                                         (if (:ok? res)
+                                           (do
+                                             (when (or (seq (:items res)) (some? (:oldest-seq res)))
+                                               (swap! batches conj {:bucket (:bucket t)
+                                                                    :oldest-seq (:oldest-seq res)
+                                                                    :items (:items res)}))
+                                             (recur (next ts)))
+                                           (do
+                                             (reset! ep-ok? false)
+                                             (reset! ep-err (:err res)))))))
+                                   {:ep-index (:index ep) :ep-id (:id ep) :batches @batches :ok? @ep-ok? :err @ep-err}))))
                            eps)]
             (doseq [ch jobs]
-              (let [{:keys [ep-id batches ok? err]} (a/<! ch)]
-                (doseq [{:keys [bucket oldest-seq items]} batches]
-                  (try
-                    (let [decoded (w/mbx-ingest-polled-for (:engine mbx) ep-id bucket oldest-seq items)]
-                      (when-let [rev (:revocations mbx)]
-                        (doseq [m decoded]
-                          (when (and (map? m) (= "revoke" (get m "kind")) (get m "tombstone"))
-                            (try (w/revocation-ingest-tracked! rev (:config mbx) (get m "tombstone"))
-                                 (catch :default _ nil)))))
-                      (swap! acc-atom into decoded))
-                    (catch :default e
-                      (when (nil? @first-err) (reset! first-err (ex-message e))))))
+              (let [{:keys [ep-index ep-id batches ok? err]} (a/<! ch)]
                 (when (and err (nil? @first-err)) (reset! first-err err))
-                (when ok? (swap! healthy inc)))))
+                (when ok? (swap! healthy inc))
+                (when (or allow-partial? ok?)
+                  (doseq [{:keys [bucket oldest-seq items]} batches]
+                    (try
+                      (let [decoded (w/mbx-ingest-polled-items-for (:engine mbx) ep-id bucket oldest-seq items)]
+                        (when-let [rev (:revocations mbx)]
+                          (doseq [{:keys [value]} decoded]
+                            (when (and (map? value) (= "revoke" (get value "kind")) (get value "tombstone"))
+                              (try (w/revocation-ingest-tracked! rev (:config mbx) (get value "tombstone"))
+                                   (catch :default _ nil)))))
+                        (swap! acc-atom into (map (fn [{:keys [bucket seq value]}]
+                                                    (value->envelope ep-index bucket seq value))
+                                                  decoded)))
+                      (catch :default e
+                        (when (nil? @first-err) (reset! first-err (ex-message e))))))))))
           (cond
             (= (count eps) 1)
             (if-let [e @first-err]
@@ -775,6 +985,96 @@
       (close! out))
     out))
 
+(defn mbx-poll-messages-partial! [mbx-h]
+  (mbx-poll-messages-inner! mbx-h true))
+
+(defn mbx-poll-messages! [mbx-h]
+  (mbx-poll-messages-inner! mbx-h false))
+
+(defn mbx-poll! [mbx-h]
+  (let [out (chan 1)]
+    (a/go
+      (let [r (a/<! (mbx-poll-messages! mbx-h))]
+        (if (:error r)
+          (put! out (cond-> {:error (:error r)}
+                      (:partial r) (assoc :partial (mapv :payload (:partial r)))))
+          (put! out {:messages (mapv :payload (:messages r))})))
+      (close! out))
+    out))
+
+(defn mbx-replay! [mbx-h {:keys [bucket after before limit endpoint-index]}]
+  (let [mbx (mbx-state mbx-h)
+        out (chan 1)]
+    (a/go
+      (try
+        (let [ep-idx (or endpoint-index 0)
+              ep (nth (:endpoints mbx) ep-idx nil)]
+          (if-not ep
+            (put! out {:error (str "invalid endpoint index: " ep-idx)})
+            (let [targets (w/mbx-poll-targets-for (:engine mbx) (:id ep) (js/Math.floor (/ (js/Date.now) 1000)))
+                  target (if bucket
+                           (first (filter #(= (:bucket %) bucket) targets))
+                           (last targets))]
+              (if-not target
+                (put! out {:error (if bucket (str "inactive bucket: " bucket) "no active buckets")})
+                (if (and (some? after) (some? before))
+                  (put! out {:error "pass either after or before, not both"})
+                  (let [a-norm (when (some? after) (normalize-dec-seq after "after"))
+                        b-norm (when (some? before) (normalize-dec-seq before "before"))
+                        lim (max 1 (min (or limit mbx-default-page-limit) 500))
+                        query (cond-> [(str "limit=" lim)]
+                                a-norm (conj (str "after=" (pct-encode a-norm)))
+                                b-norm (conj (str "before=" (pct-encode b-norm))))
+                        url (str (:base-url ep) "/mailbox/v1/rooms/" (pct-encode (:mailbox-room-id target))
+                                 "/messages?" (str/join "&" query))
+                        r (a/<! (a/go
+                                  (loop [attempt 0]
+                                    (let [tr (a/<! (mbx-ensure-token ep (:mailbox-room-id target)))]
+                                      (if (:error tr)
+                                        tr
+                                        (let [hdrs (cond-> {"Authorization" (str "Bearer " (:token tr))}
+                                                     (:host-header ep) (assoc "Host" (:host-header ep))
+                                                     (:origin-header ep) (assoc "Origin" (:origin-header ep)))
+                                              res (a/<! (http-request! "GET" url hdrs nil (:proxy ep) max-http-bytes (:poll-timeout-ms mbx)))]
+                                          (if (and (= 401 (:status res)) (zero? attempt))
+                                            (do (mbx-invalidate-token! ep (:mailbox-room-id target) (:token tr))
+                                                (recur 1))
+                                            res)))))))]
+                    (cond
+                      (:error r) (put! out r)
+                      (= 404 (:status r))
+                      (put! out {:items []
+                                 :has-more false
+                                 :gap (boolean (and a-norm (js* "(~{} > 0n)" (js/BigInt a-norm))))})
+                      (not= 200 (:status r))
+                      (put! out {:error (str "replay status " (:status r))})
+                      :else
+                    (let [parsed (w/parse-json-raw (w/vec->utf8 (:body r)))
+                          oldest (get parsed "oldest_seq")
+                          latest (get parsed "latest_seq")
+                          gap? (boolean (and a-norm
+                                             (string? oldest)
+                                             (re-matches #"[0-9]+" oldest)
+                                             (js* "(~{} > (~{} + 1n))" (js/BigInt oldest) (js/BigInt a-norm))))
+                          items (vec (keep (fn [m]
+                                             (let [sq (when (map? m) (get m "seq"))
+                                                   pl (when (map? m) (get m "payload"))]
+                                               (when (and (string? sq) (string? pl))
+                                                 (try
+                                                   (when-let [opened (w/mbx-open-blob-in-bucket (:engine mbx) (:bucket target) (w/b64->vec pl))]
+                                                     (value->envelope ep-idx (:bucket target) sq opened))
+                                                   (catch :default _ nil)))))
+                                           (get parsed "messages" [])))]
+                      (put! out {:items items
+                                 :has-more (boolean (get parsed "has_more"))
+                                 :oldest-seq oldest
+                                 :latest-seq latest
+                                 :gap gap?})))))))))
+        (catch :default e
+          (put! out {:error (ex-message e)})))
+      (close! out))
+    out))
+
 (defn mbx-close! [mbx-h]
   (let [mbx (mbx-state mbx-h)]
     (doseq [ep (:endpoints mbx)]
@@ -783,14 +1083,88 @@
     (w/close! (:engine mbx))))
 
 ;; ---------------------------------------------------------------------------
+;; TURN credentials provider
+;; ---------------------------------------------------------------------------
+
+(deftype TurnServer [urls username credential]
+  IPrintWithWriter
+  (-pr-writer [_ writer _]
+    (-write writer (str "#<ap2p/turn-server urls=" (count urls) " <redacted>>")))
+  Object
+  (toString [_] (str "#<ap2p/turn-server urls=" (count urls) " <redacted>>"))
+  (toJSON [_] "<redacted>"))
+
+(defn turn-server-urls [^TurnServer s] (.-urls s))
+(defn turn-server-username [^TurnServer s] (.-username s))
+(defn turn-server-credential [^TurnServer s] (.-credential s))
+
+(defn make-turn-provider [{:keys [base-url origin-header host-header bearer-token proxy renew-before-seconds]}]
+  (let [norm (str/replace (str base-url) #"/+$" "")]
+    (when (and (onion-url? norm) (nil? proxy))
+      (throw (js/Error. ".onion turn-credentials endpoint requires :proxy")))
+    (RedactedProvider.
+      {:base-url norm
+       :origin-header origin-header
+       :host-header host-header
+       :bearer-token bearer-token
+       :proxy proxy
+       :renew-before-ms (* 1000 (max 0 (or renew-before-seconds 60)))
+       :cached (atom [])
+       :expires-at-ms (atom 0)}
+      "ap2p/turn-provider")))
+
+(defn turn-fetch-servers! [provider]
+  (let [out (chan 1)
+        now (js/Date.now)]
+    (if (and (seq @(:cached provider)) (> (- @(:expires-at-ms provider) now) (:renew-before-ms provider)))
+      (do (put! out {:servers @(:cached provider)}) (close! out))
+      (a/go
+        (try
+          (let [hdrs (cond-> {}
+                       (:host-header provider) (assoc "Host" (:host-header provider))
+                       (:origin-header provider) (assoc "Origin" (:origin-header provider))
+                       (:bearer-token provider) (assoc "Authorization" (str "Bearer " (:bearer-token provider))))
+                url (str (:base-url provider) "/turn-credentials")
+                r (a/<! (http-request! "GET" url hdrs nil (:proxy provider) 65536 15000))]
+            (cond
+              (:error r) (put! out r)
+              (not (and (<= 200 (:status r)) (< (:status r) 300)))
+              (put! out {:error (str "turn-credentials status " (:status r))})
+              :else
+              (let [parsed (w/parse-json-raw (w/vec->utf8 (:body r)))
+                    inner (let [c (get parsed "credentials")] (if (map? c) c parsed))
+                    raw-urls (let [u (get inner "urls")] (cond (sequential? u) u (string? u) [u] :else []))
+                    urls (vec (filter #(and (string? %) (re-find #"(?i)^turns?:" %)) raw-urls))
+                    username (get inner "username" "")
+                    credential (get inner "credential" "")
+                    raw-ttl (get inner "ttl" 3600)
+                    ttl (if (and (number? raw-ttl) (js/Number.isFinite raw-ttl)) (max 60 (min raw-ttl 86400)) 3600)]
+                (cond
+                  (empty? urls) (put! out {:error "no valid turn:/turns: URLs in turn-credentials"})
+                  (or (str/blank? username) (str/blank? credential)) (put! out {:error "empty TURN username or credential"})
+                  :else (let [srvs [(TurnServer. urls username credential)]]
+                          (reset! (:cached provider) srvs)
+                          (reset! (:expires-at-ms provider) (+ (js/Date.now) (* ttl 1000)))
+                          (put! out {:servers srvs}))))))
+          (catch :default e
+            (put! out {:error (ex-message e)})))
+        (close! out)))
+    out))
+
+;; ---------------------------------------------------------------------------
 ;; Live Room over WebSocket + injectable RTC factory
 ;; ---------------------------------------------------------------------------
+
+(def ^:private fatal-relay-error-codes
+  #{"room-full" "too-many-rooms" "origin-not-allowed"
+    "invalid-room" "invalid-peer" "app-suspended"})
 
 (defn- normalize-cmd-event [cmd]
   (case (:type cmd)
     :emit-peer-verified {:type :peer-verified
                          :peer-id (:peer-id cmd)
                          :identity (:identity cmd)
+                         :public-keys (:public-keys cmd)
                          :delegation (:delegation cmd)}
     :emit-identity-revoked {:type :identity-revoked
                             :root (:root cmd)
@@ -878,7 +1252,8 @@
                   [s o]))]
           (recur (inc pos) next-seen next-out))))))
 
-(defn join-room [{:keys [ws-url endpoints config secret peer-id identity ip-privacy has-turn? limits cover-traffic host-header origin-header proxy allow-proxy-with-rtc? rtc-factory allows-direct? revocations pinned-roots]}]
+(defn join-room [{:keys [ws-url endpoints config secret peer-id identity ip-privacy has-turn? limits cover-traffic host-header origin-header proxy allow-proxy-with-rtc? rtc-factory allows-direct? revocations pinned-roots auto-reconnect max-reconnect-delay-ms]
+                  :or {auto-reconnect true max-reconnect-delay-ms 30000}}]
   (let [out (chan 1)
         privacy (or ip-privacy :trusted-direct)
         multi? (> (count endpoints) 1)
@@ -967,14 +1342,48 @@
                             (try (f ev) (catch :default _ nil)))
                           (when-not @closed?
                             (try (put! events ev) (catch :default _ nil)))))
-            emit-ws-closed-once! (fn []
-                                   (when (and (not @closed?) (compare-and-set! ws-closed-emitted? false true))
-                                     (safe-put! {:type :ws-closed})))
+            emit-ws-closed-once! (fn
+                                   ([] (when (and (not @closed?) (compare-and-set! ws-closed-emitted? false true))
+                                         (safe-put! {:type :connection-status :status {:state :closed :reason "ws_closed"}})
+                                         (safe-put! {:type :ws-closed})))
+                                   ([reason] (when (and (not @closed?) (compare-and-set! ws-closed-emitted? false true))
+                                               (safe-put! {:type :connection-status :status {:state :closed :reason reason}})
+                                               (safe-put! {:type :ws-closed}))))
+            auto-reconnect? (boolean auto-reconnect)
+            max-delay-ms (max 250 (or max-reconnect-delay-ms 30000))
             open-sockets (atom {})
+            socket-opened-at (atom {})
+            connecting-eps (atom #{})
+            reconnect-timers (atom {})
+            reconnect-attempts (atom {})
+            fatal-eps (atom #{})
+            peer-transports (atom {})
+            peer-fps (atom {})
+            peer-keys (atom {})
             endpoint-rosters (atom {})
             pending-initial (atom (count resolved-eps))
             peers (atom {})
             feed! (atom nil)
+            emit-joined-status! (fn []
+                                  (when-not @closed?
+                                    (reset! ws-closed-emitted? false)
+                                    (safe-put! {:type :connection-status
+                                                :status {:state :joined
+                                                         :active-endpoints (count @open-sockets)
+                                                         :total-endpoints (count resolved-eps)}})))
+            refresh-peer-transport! (fn [target]
+                                      (when-not @closed?
+                                        (if-let [t (w/room-engine-peer-transport engine target)]
+                                          (when (not= (get @peer-transports target) t)
+                                            (swap! peer-transports assoc target t)
+                                            (safe-put! {:type :peer-transport-changed :peer-id target :transport t}))
+                                          (swap! peer-transports dissoc target))))
+            flush-pending-cmds! (fn [dispatch-fn]
+                                  (when-not @closed?
+                                    (try
+                                      (let [pcmds (w/room-engine-drain-pending-commands! engine)]
+                                        (when (seq pcmds) (dispatch-fn pcmds)))
+                                      (catch :default _ nil))))
             send-signal! (fn [_to frame-str]
                            (doseq [[_ sock] @open-sockets]
                              (try ((:send! sock) frame-str) (catch :default _ nil))))
@@ -1015,16 +1424,29 @@
                                 :close-peer-connection (when-let [a (get @peers (:peer-id cmd))]
                                                          (swap! peers dissoc (:peer-id cmd))
                                                          (when-let [f (:close! a)] (f)))
-                                :emit-peer-verified (do
-                                                      (when (and revocations (:identity cmd))
+                                :emit-peer-verified (let [rpid (:peer-id cmd)
+                                                          id-fp (:identity cmd)
+                                                          pks (w/room-engine-peer-public-keys engine rpid)]
+                                                      (when id-fp (swap! peer-fps assoc rpid id-fp))
+                                                      (when pks (swap! peer-keys assoc rpid pks))
+                                                      (when (and revocations id-fp)
                                                         (try
                                                           (w/room-engine-export-revocations! engine revocations)
                                                           (catch :default _ nil)))
-                                                      (safe-put! (normalize-cmd-event cmd))
+                                                      (safe-put! (normalize-cmd-event (assoc cmd :public-keys pks)))
+                                                      (refresh-peer-transport! rpid)
                                                       (when allows-direct?
-                                                        (let [ok? (try (true? (allows-direct? (:peer-id cmd) (:identity cmd)))
+                                                        (let [ok? (try (true? (allows-direct? rpid id-fp))
                                                                        (catch :default _ false))]
-                                                          (when ok? (swap! promote conj (:peer-id cmd))))))
+                                                          (when ok? (swap! promote conj rpid)))))
+                                :emit-peer-left (do
+                                                  (swap! peer-transports dissoc (:peer-id cmd))
+                                                  (swap! peer-fps dissoc (:peer-id cmd))
+                                                  (swap! peer-keys dissoc (:peer-id cmd))
+                                                  (safe-put! (normalize-cmd-event cmd)))
+                                :emit-direct-policy-changed (do
+                                                              (safe-put! (normalize-cmd-event cmd))
+                                                              (refresh-peer-transport! (:peer-id cmd)))
                                 :emit-identity-revoked (do
                                                          (when revocations
                                                            (try
@@ -1037,15 +1459,30 @@
                             (@feed! {"type" "set_peer_direct_trust" "peer_id" target "trusted" true}))))
             handle-feed! (fn [input]
                            (when-not @closed?
-                             (dispatch! (w/room-engine-handle! engine (js/Date.now) input))))
+                             (dispatch! (w/room-engine-handle! engine (js/Date.now) input))
+                             (let [ty (get input "type")
+                                   tpid (get input "peer_id")]
+                               (when (and (or (= ty "dc_open") (= ty "dc_closed")) (string? tpid))
+                                 (refresh-peer-transport! tpid)))))
             _ (reset! feed! handle-feed!)
-            on-msg (fn [idx raw-text]
-                     (when-not @closed?
+            on-msg (fn [idx sock-obj raw-text]
+                     (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
                        (try
                          (when-let [msg (w/parse-json-raw raw-text)]
                            (when (map? msg)
                              (case (get msg "t")
+                               "error" (let [code (or (get msg "code") "unknown")
+                                             emsg (get msg "message")]
+                                         (if (contains? fatal-relay-error-codes code)
+                                           (do
+                                             (swap! fatal-eps conj idx)
+                                             (when-let [tm (get @reconnect-timers idx)]
+                                               (js/clearTimeout tm)
+                                               (swap! reconnect-timers dissoc idx)))
+                                           (swap! reconnect-attempts update idx #(max 1 (inc (or % 0)))))
+                                         (safe-put! {:type :relay-error :code code :message emsg :endpoint-index idx}))
                                "peers" (let [raw-peers (get msg "peers")]
+                                         (swap! reconnect-attempts assoc idx 0)
                                          (when (sequential? raw-peers)
                                            (swap! endpoint-rosters assoc idx
                                                   (vec (take max-roster-peers
@@ -1072,14 +1509,114 @@
                                               (handle-feed! {"type" "ws_signal" "from" from "payload" pl-str}))))
                                nil)))
                          (catch :default _ nil))))
-            on-ep-close (fn [idx]
-                          (when-not @closed?
+            schedule-reconnect-fn (atom nil)
+            open-ep-ws! (fn [idx ep on-open-cb on-fail-cb]
+                          (if (node?)
+                            (let [WS (js/require "ws")
+                                  ep-url (:ws-url ep)
+                                  hdrs (cond-> {}
+                                         (:host-header ep) (assoc "Host" (:host-header ep))
+                                         (:origin-header ep) (assoc "Origin" (:origin-header ep)))
+                                  u (parse-url ep-url)
+                                  connect-ws (fn [sock]
+                                               (if @closed?
+                                                 (when sock (try (.destroy sock) (catch :default _ nil)))
+                                                 (let [opts (clj->js (cond-> {:headers hdrs
+                                                                              :maxPayload 1048576
+                                                                              :handshakeTimeout io-timeout-ms}
+                                                                       sock (assoc :createConnection (fn [] sock))))
+                                                       ^js ws (WS. ep-url opts)
+                                                       sock-obj {:send! (fn [d] (.send ws d))
+                                                                 :close! (fn [] (.close ws))
+                                                                 :on-close-fn (atom nil)}
+                                                       opened? (atom false)]
+                                                   (.on ws "error" (fn [e]
+                                                                     (when-not @opened?
+                                                                       (on-fail-cb idx (or (.-message e) (str e))))))
+                                                   (.once ws "open" (fn []
+                                                                      (reset! opened? true)
+                                                                      (.on ws "message" (fn [data] (on-msg idx sock-obj (if (string? data) data (.toString data "utf8")))))
+                                                                      (.on ws "close" (fn [] (when-let [f @(:on-close-fn sock-obj)] (f))))
+                                                                      (on-open-cb idx sock-obj))))))]
+                              (if (:proxy ep)
+                                (-> (open-proxied-socket (:hostname u) (:port u) (:tls? u) (:proxy ep))
+                                    (.then connect-ws)
+                                    (.catch (fn [e] (on-fail-cb idx (or (.-message e) (str e))))))
+                                (try
+                                  (connect-ws nil)
+                                  (catch :default e
+                                    (on-fail-cb idx (or (.-message e) (str e)))))))
+                            (try
+                              (let [^js ws (js/WebSocket. (:ws-url ep))
+                                    sock-obj {:send! (fn [d] (.send ws d))
+                                              :close! (fn [] (.close ws))
+                                              :on-close-fn (atom nil)}
+                                    opened? (atom false)]
+                                (set! (.-onerror ws) (fn [e]
+                                                       (when-not @opened?
+                                                         (on-fail-cb idx (str e)))))
+                                (set! (.-onopen ws) (fn []
+                                                      (reset! opened? true)
+                                                      (set! (.-onmessage ws) (fn [ev] (when (string? (.-data ev)) (on-msg idx sock-obj (.-data ev)))))
+                                                      (set! (.-onclose ws) (fn [] (when-let [f @(:on-close-fn sock-obj)] (f))))
+                                                      (on-open-cb idx sock-obj))))
+                              (catch :default e
+                                (on-fail-cb idx (or (.-message e) (str e)))))))
+            on-ep-close (fn [idx sock-obj]
+                          (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
                             (swap! open-sockets dissoc idx)
+                            (swap! socket-opened-at dissoc idx)
                             (when (contains? @endpoint-rosters idx)
                               (swap! endpoint-rosters dissoc idx)
                               (handle-feed! {"type" "roster_update" "peers" (union-endpoint-rosters @endpoint-rosters pid)}))
-                            (when (and (empty? @open-sockets) (zero? @pending-initial))
-                              (emit-ws-closed-once!))))
+                            (if (and auto-reconnect? (not (contains? @fatal-eps idx)))
+                              (when-let [sr @schedule-reconnect-fn] (sr idx))
+                              (when (and (empty? @open-sockets) (zero? @pending-initial) (empty? @reconnect-timers) (empty? @connecting-eps))
+                                (emit-ws-closed-once! (if (empty? @fatal-eps) "ws_closed" "relay_rejected"))))))
+            attempt-reconnect! (fn [idx]
+                                 (let [ep (nth resolved-eps idx nil)]
+                                   (when (and ep (not @closed?) (not (contains? @fatal-eps idx))
+                                              (not (contains? @open-sockets idx)) (not (contains? @connecting-eps idx)))
+                                     (swap! connecting-eps conj idx)
+                                     (let [done-ch (chan 1)]
+                                       (open-ep-ws! idx ep
+                                                    (fn [i sock-obj]
+                                                      (if (or @closed? (contains? @fatal-eps i) (contains? @open-sockets i))
+                                                        (do (swap! connecting-eps disj i)
+                                                            (try ((:close! sock-obj)) (catch :default _ nil))
+                                                            (put! done-ch :skipped) (close! done-ch))
+                                                        (do
+                                                          (reset! (:on-close-fn sock-obj) #(on-ep-close i sock-obj))
+                                                          (swap! open-sockets assoc i sock-obj)
+                                                          (swap! socket-opened-at assoc i (js/Date.now))
+                                                          (swap! connecting-eps disj i)
+                                                          (try ((:send! sock-obj) (w/json-str {"t" "join" "room" room-id "peer" pid}))
+                                                               (catch :default _ nil))
+                                                          (emit-joined-status!)
+                                                          (put! done-ch :ok) (close! done-ch))))
+                                                    (fn [i _err]
+                                                      (swap! connecting-eps disj i)
+                                                      (when (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps i)) (not (contains? @open-sockets i)))
+                                                        (when-let [sr @schedule-reconnect-fn] (sr i)))
+                                                      (put! done-ch :err) (close! done-ch)))
+                                       done-ch))))
+            _ (reset! schedule-reconnect-fn
+                      (fn [idx]
+                        (when (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps idx))
+                                   (not (contains? @open-sockets idx)) (not (contains? @connecting-eps idx))
+                                   (not (contains? @reconnect-timers idx)))
+                          (let [attempt (inc (or (get @reconnect-attempts idx) 0))
+                                _ (swap! reconnect-attempts assoc idx attempt)
+                                _ (when (empty? @open-sockets)
+                                    (safe-put! {:type :connection-status :status {:state :reconnecting :attempt attempt}}))
+                                base (min max-delay-ms (* 500 (js/Math.pow 2 (max 0 (dec attempt)))))
+                                delay-ms (max 100 (js/Math.floor (* base (+ 0.75 (* 0.5 (js/Math.random))))))
+                                tm (js/setTimeout (fn []
+                                                    (swap! reconnect-timers dissoc idx)
+                                                    (attempt-reconnect! idx))
+                                                  delay-ms)]
+                            (when (and tm (.-unref tm)) (.unref tm))
+                            (swap! reconnect-timers assoc idx tm)))))
             tick-timer (atom nil)
             ping-timer (atom nil)
             media-session-active? (atom false)
@@ -1098,6 +1635,66 @@
                                        (handle-feed! {"type" "send_binary" "data_b64" (w/bytes->b64 bs)})
                                        (throw (js/Error. "local delegated identity expired or revoked")))
                                      (handle-feed! {"type" "send_binary" "data_b64" (w/bytes->b64 bs)}))
+                      :send-msg-to! (fn [target payload]
+                                      (when @closed? (throw (ex-info "room closed" {:type :ap2p/closed})))
+                                      (try
+                                        (dispatch! (w/room-engine-send-json-to! engine (js/Date.now) target payload))
+                                        (catch :default e
+                                          (flush-pending-cmds! dispatch!)
+                                          (let [msg (or (ex-message e) (str e))]
+                                            (if (str/starts-with? msg "PEER_NOT_FOUND:")
+                                              (throw (ex-info (str "peer not found: " target) {:type :ap2p/peer-not-found :peer-id target}))
+                                              (throw e))))))
+                      :send-binary-to! (fn [target bs]
+                                         (when @closed? (throw (ex-info "room closed" {:type :ap2p/closed})))
+                                         (try
+                                           (dispatch! (w/room-engine-send-binary-to! engine (js/Date.now) target bs))
+                                           (catch :default e
+                                             (flush-pending-cmds! dispatch!)
+                                             (let [msg (or (ex-message e) (str e))]
+                                               (if (str/starts-with? msg "PEER_NOT_FOUND:")
+                                                 (throw (ex-info (str "peer not found: " target) {:type :ap2p/peer-not-found :peer-id target}))
+                                                 (throw e))))))
+                      :peer-public-keys (fn [target]
+                                          (if @closed? nil (or (get @peer-keys target) (w/room-engine-peer-public-keys engine target))))
+                      :peer-identity (fn [target]
+                                       (when-not @closed?
+                                         (when-let [fp (get @peer-fps target)]
+                                           (when-let [pks (or (get @peer-keys target) (w/room-engine-peer-public-keys engine target))]
+                                             {:fingerprint fp :public-keys pks :delegation (w/room-engine-peer-delegation engine target)}))))
+                      :peer-transport (fn [target]
+                                        (if @closed? nil (w/room-engine-peer-transport engine target)))
+                      :wake! (fn []
+                               (a/go
+                                 (when-not @closed?
+                                   (let [was-fatal @fatal-eps
+                                         had-fatal-roster? (some #(contains? @endpoint-rosters %) was-fatal)]
+                                     (reset! fatal-eps #{})
+                                     (doseq [idx was-fatal]
+                                       (swap! endpoint-rosters dissoc idx)
+                                       (when-let [s (get @open-sockets idx)]
+                                         (swap! open-sockets dissoc idx)
+                                         (swap! socket-opened-at dissoc idx)
+                                         (try ((:close! s)) (catch :default _ nil))))
+                                     (when had-fatal-roster?
+                                       (sync-roster!))
+                                     (let [pf (w/json-str {"t" "ping"})
+                                           now (js/Date.now)]
+                                       (doseq [[idx s] @open-sockets]
+                                         (when-let [opened (get @socket-opened-at idx)]
+                                           (when (>= (- now opened) 10000)
+                                             (swap! reconnect-attempts assoc idx 0)))
+                                         (try ((:send! s) pf)
+                                              (catch :default _ (on-ep-close idx s)))))
+                                     (doseq [idx (range (count resolved-eps))]
+                                       (when-not (contains? @open-sockets idx)
+                                         (when-let [tm (get @reconnect-timers idx)]
+                                           (js/clearTimeout tm)
+                                           (swap! reconnect-timers dissoc idx))
+                                         (swap! reconnect-attempts assoc idx 0)
+                                         (when-let [ch (attempt-reconnect! idx)]
+                                           (a/<! ch))))))
+                                 true))
                       :send-revocation! (fn [tomb] (handle-feed! {"type" "send_revocation" "tombstone" tomb}))
                       :ingest-revocation! (fn [tomb] (handle-feed! {"type" "ingest_revocation" "tombstone" tomb}))
                       :pin-root! (fn [root-hex]
@@ -1149,6 +1746,8 @@
                                 (when (compare-and-set! closed? false true)
                                   (when-let [t @tick-timer] (js/clearInterval t))
                                   (when-let [t @ping-timer] (js/clearInterval t))
+                                  (doseq [[_ t] @reconnect-timers] (js/clearTimeout t))
+                                  (reset! reconnect-timers {})
                                   (reset! listeners #{})
                                   (doseq [[_ a] @peers] (when-let [f (:close! a)] (try (f) (catch :default _ nil))))
                                   (reset! peers {})
@@ -1179,9 +1778,14 @@
                                                               (catch :default _ nil)))
                                                           (handle-feed! {"type" "timer_tick"})) tick-ms)
                                     pt (js/setInterval #(when-not @closed?
-                                                          (let [pf (w/json-str {"t" "ping"})]
-                                                            (doseq [[_ s] @open-sockets]
-                                                              (try ((:send! s) pf) (catch :default _ nil)))))
+                                                          (let [pf (w/json-str {"t" "ping"})
+                                                                now (js/Date.now)]
+                                                            (doseq [[idx s] @open-sockets]
+                                                              (when-let [opened (get @socket-opened-at idx)]
+                                                                (when (>= (- now opened) 10000)
+                                                                  (swap! reconnect-attempts assoc idx 0)))
+                                                              (try ((:send! s) pf)
+                                                                   (catch :default _ (on-ep-close idx s))))))
                                                        20000)]
                                 (when (and tt (.-unref tt)) (.unref tt))
                                 (when (and pt (.-unref pt)) (.unref pt))
@@ -1191,6 +1795,13 @@
                            (when (compare-and-set! finished? false true)
                              (when-let [st @settle-timer] (js/clearTimeout st))
                              (handle-feed! {"type" "timer_tick"})
+                             (emit-joined-status!)
+                             (when auto-reconnect?
+                               (doseq [idx (range total)]
+                                 (when (and (not (contains? @open-sockets idx))
+                                            (not (contains? @connecting-eps idx))
+                                            (not (contains? @fatal-eps idx)))
+                                   (when-let [sr @schedule-reconnect-fn] (sr idx)))))
                              (start-timers!)
                              (put! out {:room room-map})
                              (close! out)))
@@ -1207,11 +1818,14 @@
                               (close! out)))
               on-ep-open! (fn [idx sock-obj]
                             (swap! pending-initial #(max 0 (dec %)))
+                            (swap! connecting-eps disj idx)
                             (swap! settled inc)
-                            (if @closed?
+                            (if (or @closed? (contains? @fatal-eps idx) (contains? @open-sockets idx))
                               (try ((:close! sock-obj)) (catch :default _ nil))
                               (do
+                                (reset! (:on-close-fn sock-obj) #(on-ep-close idx sock-obj))
                                 (swap! open-sockets assoc idx sock-obj)
+                                (swap! socket-opened-at assoc idx (js/Date.now))
                                 (try ((:send! sock-obj) (w/json-str {"t" "join" "room" room-id "peer" pid}))
                                      (catch :default _ nil))))
                             (when-not @finished?
@@ -1221,65 +1835,22 @@
                                 (let [st (js/setTimeout finish-ok! multi-connect-settle-ms)]
                                   (when (and st (.-unref st)) (.unref st))
                                   (reset! settle-timer st)))))
-              on-ep-fail! (fn [_idx msg]
+              on-ep-fail! (fn [idx msg]
                             (swap! pending-initial #(max 0 (dec %)))
+                            (swap! connecting-eps disj idx)
                             (swap! settled inc)
                             (reset! last-err msg)
                             (if @finished?
-                              (when (and (empty? @open-sockets) (zero? @pending-initial) (not @closed?))
-                                (emit-ws-closed-once!))
+                              (if (and auto-reconnect? (not (contains? @fatal-eps idx)) (not @closed?))
+                                (when-let [sr @schedule-reconnect-fn] (sr idx))
+                                (when (and (empty? @open-sockets) (zero? @pending-initial) (empty? @reconnect-timers) (not @closed?))
+                                  (emit-ws-closed-once!)))
                               (when (= @settled total)
                                 (if (seq @open-sockets)
                                   (finish-ok!)
                                   (finish-err! @last-err)))))]
+          (safe-put! {:type :connection-status :status {:state :connecting}})
           (doseq [[idx ep] (map-indexed vector resolved-eps)]
-            (if (node?)
-              (let [WS (js/require "ws")
-                    ep-url (:ws-url ep)
-                    hdrs (cond-> {}
-                           (:host-header ep) (assoc "Host" (:host-header ep))
-                           (:origin-header ep) (assoc "Origin" (:origin-header ep)))
-                    u (parse-url ep-url)
-                    connect-ws (fn [sock]
-                                 (if @closed?
-                                   (when sock (try (.destroy sock) (catch :default _ nil)))
-                                   (let [opts (clj->js (cond-> {:headers hdrs
-                                                                :maxPayload 1048576
-                                                                :handshakeTimeout io-timeout-ms}
-                                                         sock (assoc :createConnection (fn [] sock))))
-                                         ^js ws (WS. ep-url opts)
-                                         sock-obj {:send! (fn [d] (.send ws d))
-                                                   :close! (fn [] (.close ws))}
-                                         opened? (atom false)]
-                                     (.on ws "error" (fn [e]
-                                                       (when-not @opened?
-                                                         (on-ep-fail! idx (or (.-message e) (str e))))))
-                                     (.once ws "open" (fn []
-                                                        (reset! opened? true)
-                                                        (.on ws "message" (fn [data] (on-msg idx (if (string? data) data (.toString data "utf8")))))
-                                                        (.on ws "close" (fn [] (on-ep-close idx)))
-                                                        (on-ep-open! idx sock-obj))))))]
-                (if (:proxy ep)
-                  (-> (open-proxied-socket (:hostname u) (:port u) (:tls? u) (:proxy ep))
-                      (.then connect-ws)
-                      (.catch (fn [e] (on-ep-fail! idx (or (.-message e) (str e))))))
-                  (try
-                    (connect-ws nil)
-                    (catch :default e
-                      (on-ep-fail! idx (or (.-message e) (str e)))))))
-              (try
-                (let [^js ws (js/WebSocket. (:ws-url ep))
-                      sock-obj {:send! (fn [d] (.send ws d))
-                                :close! (fn [] (.close ws))}
-                      opened? (atom false)]
-                  (set! (.-onerror ws) (fn [e]
-                                         (when-not @opened?
-                                           (on-ep-fail! idx (str e)))))
-                  (set! (.-onopen ws) (fn []
-                                        (reset! opened? true)
-                                        (set! (.-onmessage ws) (fn [ev] (when (string? (.-data ev)) (on-msg idx (.-data ev)))))
-                                        (set! (.-onclose ws) (fn [] (on-ep-close idx)))
-                                        (on-ep-open! idx sock-obj))))
-                (catch :default e
-                  (on-ep-fail! idx (or (.-message e) (str e))))))))
+            (swap! connecting-eps conj idx)
+            (open-ep-ws! idx ep on-ep-open! on-ep-fail!)))
         out))))))

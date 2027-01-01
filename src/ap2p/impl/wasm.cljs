@@ -231,6 +231,24 @@
 (defn identity-from-b64url [seed-b64 cfg-h]
   (wrap-handle :identity (.from_seed_b64url (.-WasmHybridIdentity (wm)) seed-b64 (unwrap-handle :config cfg-h))))
 
+(defn identity-from-key-seeds [ed-seed mldsa-seed]
+  (let [ed-u8 (js/Uint8Array. (vec->u8 ed-seed))
+        ml-u8 (js/Uint8Array. (vec->u8 mldsa-seed))]
+    (try
+      (wrap-handle :identity (.from_key_seeds (.-WasmHybridIdentity (wm)) ed-u8 ml-u8))
+      (finally
+        (.fill ed-u8 0)
+        (.fill ml-u8 0)))))
+
+(defn identity-from-key-seeds-b64url [ed-b64 mldsa-b64]
+  (wrap-handle :identity (.from_key_seeds_b64url (.-WasmHybridIdentity (wm)) (str ed-b64) (str mldsa-b64))))
+
+(defn identity-ed-pub [id-h]
+  (u8->vec (.ed_pub (unwrap-handle :identity id-h))))
+
+(defn identity-mldsa-pub [id-h]
+  (u8->vec (.mldsa_pub (unwrap-handle :identity id-h))))
+
 (defn identity-fingerprint [id-h]
   (parse-json-kebab (.fingerprint_json (unwrap-handle :identity id-h))))
 
@@ -650,6 +668,31 @@
                                 items))]
     (parse-json-raw (.ingest_polled_for_json (unwrap-handle :mailbox-engine mbx-h) (str endpoint-id) bucket oldest-seq payload))))
 
+(defn mbx-ingest-polled-items-for [mbx-h endpoint-id bucket oldest-seq items]
+  (let [payload (json-str (mapv (fn [{:keys [seq payload]}]
+                                  {"seq" seq "payload_b64" (bytes->b64 payload)})
+                                items))]
+    (mapv (fn [it]
+            {:bucket (get it "bucket")
+             :seq (get it "seq")
+             :value (get it "value")})
+          (parse-json-raw (.ingest_polled_items_for_json (unwrap-handle :mailbox-engine mbx-h) (str endpoint-id) bucket oldest-seq payload)))))
+
+(defn mbx-open-blob-in-bucket [mbx-h bucket blob]
+  (when-let [s (.open_blob_in_bucket_json (unwrap-handle :mailbox-engine mbx-h) bucket (vec->u8 blob))]
+    (parse-json-raw s)))
+
+(defn mbx-set-cursor-for! [mbx-h endpoint-id bucket seq-dec]
+  (.set_cursor_for (unwrap-handle :mailbox-engine mbx-h) (str endpoint-id) bucket (str seq-dec))
+  nil)
+
+(defn mbx-export-cursors-json [mbx-h]
+  (.export_cursors_json (unwrap-handle :mailbox-engine mbx-h)))
+
+(defn mbx-import-cursors-json! [mbx-h cursors-json]
+  (.import_cursors_json (unwrap-handle :mailbox-engine mbx-h) (str cursors-json))
+  nil)
+
 (defn- normalize-limits-value [v]
   (cond
     (keyword? v) (str/replace (name v) "-" "_")
@@ -691,6 +734,31 @@
 (defn room-engine-verified [re-h] (parse-json-raw (.verified_peers_json (unwrap-handle :room-engine re-h))))
 (defn room-engine-allow-direct? [re-h pid] (boolean (.peer_allow_direct (unwrap-handle :room-engine re-h) pid)))
 (defn room-engine-peer-delegation [re-h pid] (parse-json-kebab (.peer_delegation_json (unwrap-handle :room-engine re-h) pid)))
+(defn room-engine-peer-public-keys [re-h pid]
+  (when-let [s (.peer_public_keys_json (unwrap-handle :room-engine re-h) pid)]
+    (let [m (parse-json-raw s)
+          ed-b64 (get m "ed_pub")
+          ml-b64 (get m "mldsa_pub")
+          red-b64 (get m "root_ed_pub")
+          rml-b64 (get m "root_mldsa_pub")
+          ed (when ed-b64 (b64url->vec ed-b64))
+          ml (when ml-b64 (b64url->vec ml-b64))
+          red (when red-b64 (b64url->vec red-b64))
+          rml (when rml-b64 (b64url->vec rml-b64))]
+      (when (and ed ml)
+        {:ed25519 ed
+         :mldsa65 ml
+         :root-ed25519 red
+         :root-mldsa65 rml
+         :ed25519-b64url ed-b64
+         :mldsa65-b64url ml-b64
+         :root-ed25519-b64url red-b64
+         :root-mldsa65-b64url rml-b64
+         :effective-ed25519 (or red ed)
+         :effective-mldsa65 (or rml ml)}))))
+(defn room-engine-peer-transport [re-h pid]
+  (when-let [s (.peer_transport (unwrap-handle :room-engine re-h) pid)]
+    (kebab-kw s)))
 (defn room-engine-self-delegation-usable? [re-h now-ms] (boolean (.self_delegation_usable (unwrap-handle :room-engine re-h) now-ms)))
 (defn room-engine-pin-root! [re-h root-hex] (.pin_root (unwrap-handle :room-engine re-h) root-hex) nil)
 (defn room-engine-revocations-json [re-h] (.revocations_json (unwrap-handle :room-engine re-h)))
@@ -744,6 +812,15 @@
 
 (defn room-engine-handle! [re-h now-ms input-map]
   (parse-room-cmds (.handle_input_json (unwrap-handle :room-engine re-h) now-ms (json-str input-map))))
+
+(defn room-engine-drain-pending-commands! [re-h]
+  (parse-room-cmds (.drain_pending_commands_json (unwrap-handle :room-engine re-h))))
+
+(defn room-engine-send-json-to! [re-h now-ms to payload]
+  (parse-room-cmds (.send_json_to_json (unwrap-handle :room-engine re-h) now-ms to (json-str payload))))
+
+(defn room-engine-send-binary-to! [re-h now-ms to bytes]
+  (parse-room-cmds (.send_binary_to_json (unwrap-handle :room-engine re-h) now-ms to (vec->u8 bytes))))
 
 ;; ---------------------------------------------------------------------------
 ;; Low-level primitives for golden vector verification

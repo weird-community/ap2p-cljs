@@ -1,6 +1,7 @@
 (ns ap2p.room
   "Idiomatic core.async AP2P room client with trusted-direct privacy by default."
-  (:require [ap2p.impl.transport :as transport]))
+  (:require [ap2p.impl.pins :as pins]
+            [ap2p.impl.transport :as transport]))
 
 (defn join
   "Connects to one (:ws-url) or more (:endpoints vector of {:ws-url :host-header
@@ -31,6 +32,44 @@
   "Sends an encrypted byte vector (auto-chunked when oversized) to verified peers."
   [room bytes]
   ((:send-bytes! room) bytes))
+
+(defn send-msg-to!
+  "Sends an encrypted JSON-compatible message exclusively to verified PEER-ID."
+  [room peer-id payload]
+  ((:send-msg-to! room) peer-id payload))
+
+(defn send-binary-to!
+  "Sends an encrypted byte vector exclusively to verified PEER-ID."
+  [room peer-id bytes]
+  ((:send-binary-to! room) peer-id bytes))
+
+(defn send-blob!
+  "Starts a live resumable Merkle-verified AP2F blob transfer to PEER-ID."
+  ([room peer-id bytes] (send-blob! room peer-id bytes pins/default-chunk-size))
+  ([room peer-id bytes chunk-size]
+   (let [sender (pins/make-sender peer-id bytes (or chunk-size pins/default-chunk-size))]
+     (send-binary-to! room peer-id (pins/sender-offer-frame sender))
+     sender)))
+
+(defn peer-public-keys
+  "Returns verified Ed25519 + ML-DSA-65 public keys for PEER-ID, or nil."
+  [room peer-id]
+  ((:peer-public-keys room) peer-id))
+
+(defn peer-identity
+  "Returns {:fingerprint :public-keys :delegation} for PEER-ID, or nil."
+  [room peer-id]
+  ((:peer-identity room) peer-id))
+
+(defn peer-transport
+  "Returns :signaling, :relayed-rtc, :direct-rtc, or nil for PEER-ID."
+  [room peer-id]
+  ((:peer-transport room) peer-id))
+
+(defn wake!
+  "Clears fatal flags, pings live sockets, and immediately reconnects dropped endpoints."
+  [room]
+  ((:wake! room)))
 
 (defn self-delegation-usable?
   "Returns true if the local identity's delegation (if any) is currently usable."

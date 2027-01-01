@@ -27,6 +27,7 @@ handles, and `core.async` channels. JS/WASM interop is strictly isolated inside
 - **Opt-in cover traffic:** `:cover-traffic` options on `ap2p.room` emit padded AEAD-encrypted chaff frames.
 - **Multi-device delegation & revocation (`ap2p.identity`, `ap2p.room`):** `create-device-link-request`, `issue-delegation-cert`, `pairing-safety-number`, `with-delegation`, `issue-revocation-tombstone`, and `make-revocation-store`.
 - **Post-quantum E2E media (`ap2p.media`):** RFC 9605 `SFrame` (`make-sender`, `make-receiver`, `sender-seal`, `receiver-open`) plus browser WebRTC Encoded Transform helpers (`create-transform-controller`, `start-media-session!`).
+- **Full SDK parity:** pairwise unicast (`send-msg-to!`, `send-binary-to!`, `send-blob!`), raw key-seed import (`ap2p.identity/from-key-seeds`), verified peer keys and transport status (`peer-public-keys`, `peer-identity`, `peer-transport`), auto-reconnect with `wake!` and `:relay-error`, persistent mailbox cursors / `poll-messages!` / paged `replay!` / shared `open-mint-token-provider`, `64 MiB` default stream ceiling, and `ap2p.turn/credentials-provider`.
 
 ## Verification
 

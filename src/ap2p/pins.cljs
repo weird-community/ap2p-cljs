@@ -3,6 +3,8 @@
    and resumable AP2F v1 live DataChannel blob streaming."
   (:require [ap2p.impl.pins :as impl]))
 
+(def default-max-stream-blob-bytes impl/default-max-stream-bytes)
+
 (defn connect
   "Constructs a pinning client over :base-url or :endpoints vector."
   [opts]

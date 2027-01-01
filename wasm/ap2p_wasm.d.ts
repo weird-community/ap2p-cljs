@@ -81,12 +81,14 @@ export class WasmHybridIdentity {
   free(): void;
   sign_bundle(cfg: WasmNamespaceConfig, kx: Uint8Array, xw: Uint8Array, mk: Uint8Array): string;
   clone_handle(): WasmHybridIdentity;
+  static from_key_seeds(ed_seed: Uint8Array, mldsa_seed: Uint8Array): WasmHybridIdentity;
   assert_for_room(cfg: WasmNamespaceConfig, room_id: string, peer_id: string, rk_b64url: string): string;
   delegation_json(): string | undefined;
   fingerprint_json(): string;
   static from_seed_b64url(seed_b64url: string, cfg: WasmNamespaceConfig): WasmHybridIdentity;
   toString(): string;
   with_delegation_json(cfg: WasmNamespaceConfig, cert_json: string): WasmHybridIdentity;
+  static from_key_seeds_b64url(ed_seed_b64url: string, mldsa_seed_b64url: string): WasmHybridIdentity;
   sign_bundle_deterministic(cfg: WasmNamespaceConfig, kx: Uint8Array, xw: Uint8Array, mk: Uint8Array, mldsa_sign_seed: Uint8Array): string;
   effective_fingerprint_json(): string;
   issue_delegation_cert_json(cfg: WasmNamespaceConfig, req_json: string, serial: number, issued_at: number, expires_at: number, capabilities: number): string;
@@ -117,12 +119,17 @@ export class WasmInviteData {
 }
 export class WasmMailboxEngine {
   free(): void;
+  set_cursor_for(endpoint_id: string, bucket: string, seq_decimal: string): void;
   poll_targets_json(now_unix_s: number): string;
   build_deposit_json(now_unix_s: number, inner_json: string): string;
   ingest_polled_json(bucket: string, oldest_seq: string | null | undefined, items_json: string): string;
+  export_cursors_json(): string;
+  import_cursors_json(cursors_json: string): void;
   poll_targets_for_json(endpoint_id: string, now_unix_s: number): string;
   ingest_polled_for_json(endpoint_id: string, bucket: string, oldest_seq: string | null | undefined, items_json: string): string;
+  open_blob_in_bucket_json(bucket: string, blob: Uint8Array): string | undefined;
   build_deposit_with_iv_json(now_unix_s: number, inner_json: string, random_iv: Uint8Array): string;
+  ingest_polled_items_for_json(endpoint_id: string, bucket: string, oldest_seq: string | null | undefined, items_json: string): string;
   build_revocation_deposit_json(now_unix_s: number, tombstone_json: string): string;
   constructor(cfg: WasmNamespaceConfig, secret: WasmRoomSecret, rotation_mode: string, lookback_days: number);
 }
@@ -189,16 +196,20 @@ export class WasmRoomEngine {
   pubsub_topic(): string;
   self_peer_id(): string;
   media_enabled(): boolean;
+  peer_transport(peer_id: string): string | undefined;
   revocations_json(): string;
   handle_input_json(now_ms: number, input_json: string): string;
   inbound_media_key(peer_id: string, now_ms: number): WasmMediaEpochKey | undefined;
   peer_allow_direct(peer_id: string): boolean;
+  send_json_to_json(now_ms: number, to: string, payload_json: string): string;
   current_skey_epoch(): Uint8Array;
   outbound_media_key(now_ms: number): WasmMediaEpochKey;
   toString(): string;
   recommended_tick_ms(): number;
+  send_binary_to_json(now_ms: number, to: string, data: Uint8Array): string;
   verified_peers_json(): string;
   peer_delegation_json(peer_id: string): string | undefined;
+  peer_public_keys_json(peer_id: string): string | undefined;
   self_delegation_usable(now_ms: number): boolean;
   send_media_signal_json(now_ms: number, to: string, payload_json: string): string;
   export_revocations_into(store: WasmRevocationStore): void;
@@ -208,6 +219,7 @@ export class WasmRoomEngine {
   media_safety_number_json(now_ms: number): string | undefined;
   peer_media_rtc_policy_json(peer_id: string, now_ms: number): string;
   sync_from_revocations_json(now_ms: number, store: WasmRevocationStore): string;
+  drain_pending_commands_json(): string;
   constructor(cfg: WasmNamespaceConfig, secret: WasmRoomSecret, self_peer_id: string, identity: WasmHybridIdentity | null | undefined, ip_privacy: string, has_turn_servers: boolean, limits_json: string | null | undefined, now_ms: number);
   room_id(): string;
   pin_root(root_fp_hex: string): void;
