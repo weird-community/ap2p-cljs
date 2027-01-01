@@ -1,0 +1,7 @@
+{
+  "name": "ap2p-wasm-internal",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./ap2p_wasm.js",
+  "browser": "./web/ap2p_wasm.js"
+}

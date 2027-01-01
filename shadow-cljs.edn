@@ -1,0 +1,9 @@
+{:deps {:aliases [:dev]}
+ :builds
+ {:node-test {:target :node-test
+              :output-to "target/node-test.js"
+              :ns-regexp "-test$"
+              :autorun true}
+  :interop-peer {:target :node-script
+                 :main ap2p.impl.interop-main/main
+                 :output-to "target/interop-peer.js"}}}

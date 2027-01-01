@@ -1,0 +1,20 @@
+{
+  "name": "ap2p-cljs",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Idiomatic pure ClojureScript SDK for white-label AP2P E2E v1 using core.async and ap2p-wasm",
+  "scripts": {
+    "test": "bash run-tests.sh"
+  },
+  "dependencies": {
+    "ap2p-wasm-internal": "file:./wasm",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@automerge/automerge": "^3.6.0",
+    "shadow-cljs": "2.28.23",
+    "source-map-support": "0.5.21",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  }
+}
