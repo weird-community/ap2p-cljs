@@ -135,13 +135,13 @@
 (defn- safe-decode [s]
   (try (js/decodeURIComponent s) (catch :default _ s)))
 
-(defn- format-host-port [net-mod host port]
+(defn- format-host-port [^js net-mod host port]
   (let [bare (strip-brackets host)]
     (if (= 6 (.isIP net-mod bare))
       (str "[" bare "]:" port)
       (str bare ":" port))))
 
-(defn- encode-socks5-addr [net-mod host]
+(defn- encode-socks5-addr [^js net-mod host]
   (let [bare (strip-brackets host)
         ver (.isIP net-mod bare)]
     (cond
@@ -581,6 +581,8 @@
      :inflight (atom {})}
     "ap2p/mailbox-token-provider"))
 
+(defn- mailbox-token-str [^MailboxToken t] (.-token t))
+
 (defn mbx-provider-invalidate! [provider base-url room failed-token]
   (let [k (provider-cache-key provider base-url room)]
     (swap! (:cache provider)
@@ -623,11 +625,11 @@
                           r (a/<! ((:fetcher provider) norm req-room))]
                       (if (:error r)
                         r
-                        (let [tok (if (instance? MailboxToken r)
-                                    r
-                                    (MailboxToken. (:token r) (or (:expires-at-ms r) (+ ((:now-ms provider)) 3600000)) (:room r)))]
+                        (let [^MailboxToken tok (if (instance? MailboxToken r)
+                                                  r
+                                                  (MailboxToken. (:token r) (or (:expires-at-ms r) (+ ((:now-ms provider)) 3600000)) (:room r)))]
                           (swap! (:cache provider) assoc k tok)
-                          {:token (.-token tok) :mailbox-token tok})))
+                          {:token (mailbox-token-str tok) :mailbox-token tok})))
                     (let [query (cond-> []
                                   (and (:scope-to-room? provider) (not (str/blank? room)))
                                   (conj (str "room=" (pct-encode room)))
@@ -1354,6 +1356,10 @@
             open-sockets (atom {})
             socket-opened-at (atom {})
             connecting-eps (atom #{})
+            connect-gens (atom {})
+            next-connect-gen (atom 1)
+            connecting-aborts (atom {})
+            peer-pc-gens (atom {})
             reconnect-timers (atom {})
             reconnect-attempts (atom {})
             fatal-eps (atom #{})
@@ -1388,7 +1394,7 @@
                            (doseq [[_ sock] @open-sockets]
                              (try ((:send! sock) frame-str) (catch :default _ nil))))
             dispatch! (fn [cmds]
-                        (let [promote (atom [])]
+                        (let [trust-updates (atom [])]
                           (doseq [cmd cmds]
                             (try
                               (case (:type cmd)
@@ -1402,28 +1408,36 @@
                                 :create-peer-connection
                                 (when rtc-factory
                                   (let [remote (:peer-id cmd)
+                                        _ (when-let [old (get @peers remote)]
+                                            (swap! peers dissoc remote)
+                                            (when-let [f (:close! old)] (try (f) (catch :default _ nil))))
+                                        pc-gen (swap! peer-pc-gens update remote #(inc (or % 0)))
                                         adapter (rtc-factory {:peer-id remote
                                                               :channel-label (:channel-label cmd)
                                                               :relay-only? (boolean (:relay-only cmd))
-                                                              :ice-restart? (boolean (:ice-restart cmd))})]
+                                                              :ice-restart? (boolean (:ice-restart cmd))})
+                                        active? (fn [] (and (= (get @peer-pc-gens remote) (get pc-gen remote))
+                                                            (identical? (get @peers remote) adapter)))]
                                     (when-let [reg (:register! adapter)]
-                                      (reg {:on-local-offer (fn [sdp] (@feed! {"type" "local_offer" "peer_id" remote "sdp" sdp}))
-                                            :on-local-answer (fn [sdp] (@feed! {"type" "local_answer" "peer_id" remote "sdp" sdp}))
-                                            :on-local-ice (fn [c] (@feed! {"type" "local_ice_candidate" "peer_id" remote
-                                                                           "candidate" (:candidate c) "sdp_mid" (:sdp-mid c)
-                                                                           "sdp_mline_index" (:sdp-mline-index c)}))
-                                            :on-dc-open (fn [] (@feed! {"type" "dc_open" "peer_id" remote}))
-                                            :on-dc-closed (fn [] (@feed! {"type" "dc_closed" "peer_id" remote}))
-                                            :on-dc-text (fn [txt] (@feed! {"type" "dc_text" "from" remote "text" txt}))
-                                            :on-dc-binary (fn [bs] (@feed! {"type" "dc_binary" "from" remote "data_b64" (w/bytes->b64 bs)}))}))
+                                      (reg {:on-local-offer (fn [sdp] (when (active?) (@feed! {"type" "local_offer" "peer_id" remote "sdp" sdp})))
+                                            :on-local-answer (fn [sdp] (when (active?) (@feed! {"type" "local_answer" "peer_id" remote "sdp" sdp})))
+                                            :on-local-ice (fn [c] (when (active?) (@feed! {"type" "local_ice_candidate" "peer_id" remote
+                                                                                           "candidate" (:candidate c) "sdp_mid" (:sdp-mid c)
+                                                                                           "sdp_mline_index" (:sdp-mline-index c)})))
+                                            :on-dc-open (fn [] (when (active?) (@feed! {"type" "dc_open" "peer_id" remote})))
+                                            :on-dc-closed (fn [] (when (active?) (@feed! {"type" "dc_closed" "peer_id" remote})))
+                                            :on-dc-text (fn [txt] (when (active?) (@feed! {"type" "dc_text" "from" remote "text" txt})))
+                                            :on-dc-binary (fn [bs] (when (active?) (@feed! {"type" "dc_binary" "from" remote "data_b64" (w/bytes->b64 bs)})))}))
                                     (swap! peers assoc remote adapter)))
                                 :create-offer (when-let [a (get @peers (:peer-id cmd))] (when-let [f (:create-offer! a)] (f)))
                                 :create-answer (when-let [a (get @peers (:peer-id cmd))] (when-let [f (:create-answer! a)] (f (:remote-sdp cmd))))
                                 :set-remote-answer (when-let [a (get @peers (:peer-id cmd))] (when-let [f (:set-remote-answer! a)] (f (:remote-sdp cmd))))
                                 :add-ice-candidate (when-let [a (get @peers (:peer-id cmd))] (when-let [f (:add-ice-candidate! a)] (f (when (:candidate cmd) {:candidate (:candidate cmd) :sdp-mid (:sdp-mid cmd) :sdp-mline-index (:sdp-mline-index cmd)}))))
-                                :close-peer-connection (when-let [a (get @peers (:peer-id cmd))]
-                                                         (swap! peers dissoc (:peer-id cmd))
-                                                         (when-let [f (:close! a)] (f)))
+                                :close-peer-connection (let [remote (:peer-id cmd)]
+                                                         (swap! peer-pc-gens update remote #(inc (or % 0)))
+                                                         (when-let [a (get @peers remote)]
+                                                           (swap! peers dissoc remote)
+                                                           (when-let [f (:close! a)] (f))))
                                 :emit-peer-verified (let [rpid (:peer-id cmd)
                                                           id-fp (:identity cmd)
                                                           pks (w/room-engine-peer-public-keys engine rpid)]
@@ -1435,11 +1449,13 @@
                                                           (catch :default _ nil)))
                                                       (safe-put! (normalize-cmd-event (assoc cmd :public-keys pks)))
                                                       (refresh-peer-transport! rpid)
-                                                      (when allows-direct?
-                                                        (let [ok? (try (true? (allows-direct? rpid id-fp))
-                                                                       (catch :default _ false))]
-                                                          (when ok? (swap! promote conj rpid)))))
+                                                      (let [ok? (if allows-direct?
+                                                                  (try (true? (allows-direct? rpid id-fp))
+                                                                       (catch :default _ false))
+                                                                  false)]
+                                                        (swap! trust-updates conj [rpid ok?])))
                                 :emit-peer-left (do
+                                                  (swap! peer-pc-gens update (:peer-id cmd) #(inc (or % 0)))
                                                   (swap! peer-transports dissoc (:peer-id cmd))
                                                   (swap! peer-fps dissoc (:peer-id cmd))
                                                   (swap! peer-keys dissoc (:peer-id cmd))
@@ -1455,8 +1471,8 @@
                                                          (safe-put! (normalize-cmd-event cmd)))
                                 (safe-put! (normalize-cmd-event cmd)))
                               (catch :default _ nil)))
-                          (doseq [target @promote]
-                            (@feed! {"type" "set_peer_direct_trust" "peer_id" target "trusted" true}))))
+                          (doseq [[target trusted?] @trust-updates]
+                            (@feed! {"type" "set_peer_direct_trust" "peer_id" target "trusted" trusted?}))))
             handle-feed! (fn [input]
                            (when-not @closed?
                              (dispatch! (w/room-engine-handle! engine (js/Date.now) input))
@@ -1510,7 +1526,12 @@
                                nil)))
                          (catch :default _ nil))))
             schedule-reconnect-fn (atom nil)
-            open-ep-ws! (fn [idx ep on-open-cb on-fail-cb]
+            alloc-connect-gen! (fn [idx]
+                                 (let [g (swap! next-connect-gen inc)]
+                                   (swap! connect-gens assoc idx g)
+                                   g))
+            open-ep-ws! (fn [idx ep gen on-open-cb on-fail-cb]
+                          (let [stale? (fn [] (or @closed? (contains? @fatal-eps idx) (not= (get @connect-gens idx) gen)))]
                           (if (node?)
                             (let [WS (js/require "ws")
                                   ep-url (:ws-url ep)
@@ -1518,50 +1539,93 @@
                                          (:host-header ep) (assoc "Host" (:host-header ep))
                                          (:origin-header ep) (assoc "Origin" (:origin-header ep)))
                                   u (parse-url ep-url)
-                                  connect-ws (fn [sock]
-                                               (if @closed?
-                                                 (when sock (try (.destroy sock) (catch :default _ nil)))
+                                  connect-ws (fn [^js sock]
+                                               (if (stale?)
+                                                 (do (when sock (try (.destroy sock) (catch :default _ nil)))
+                                                     (on-fail-cb idx gen "connect superseded"))
                                                  (let [opts (clj->js (cond-> {:headers hdrs
                                                                               :maxPayload 1048576
-                                                                              :handshakeTimeout io-timeout-ms}
+                                                                              :handshakeTimeout 10000}
                                                                        sock (assoc :createConnection (fn [] sock))))
                                                        ^js ws (WS. ep-url opts)
                                                        sock-obj {:send! (fn [d] (.send ws d))
                                                                  :close! (fn [] (.close ws))
                                                                  :on-close-fn (atom nil)}
-                                                       opened? (atom false)]
+                                                       opened? (atom false)
+                                                       failed? (atom false)
+                                                       fail-once! (fn [msg]
+                                                                    (when (compare-and-set! failed? false true)
+                                                                      (when-not @opened?
+                                                                        (on-fail-cb idx gen msg))))
+                                                       abort-fn (fn []
+                                                                  (fail-once! "connect cancelled")
+                                                                  (try (.terminate ws) (catch :default _ (try (.close ws) (catch :default _ nil)))))]
+                                                   (swap! connecting-aborts assoc idx abort-fn)
                                                    (.on ws "error" (fn [e]
-                                                                     (when-not @opened?
-                                                                       (on-fail-cb idx (or (.-message e) (str e))))))
+                                                                     (when (identical? (get @connecting-aborts idx) abort-fn)
+                                                                       (swap! connecting-aborts dissoc idx))
+                                                                     (fail-once! (or (.-message e) (str e)))))
                                                    (.once ws "open" (fn []
                                                                       (reset! opened? true)
-                                                                      (.on ws "message" (fn [data] (on-msg idx sock-obj (if (string? data) data (.toString data "utf8")))))
-                                                                      (.on ws "close" (fn [] (when-let [f @(:on-close-fn sock-obj)] (f))))
-                                                                      (on-open-cb idx sock-obj))))))]
+                                                                      (when (identical? (get @connecting-aborts idx) abort-fn)
+                                                                        (swap! connecting-aborts dissoc idx))
+                                                                      (if (stale?)
+                                                                        (try (.close ws) (catch :default _ nil))
+                                                                        (do
+                                                                          (.on ws "message" (fn [data] (on-msg idx sock-obj (if (string? data) data (.toString data "utf8")))))
+                                                                          (.on ws "close" (fn [] (when-let [f @(:on-close-fn sock-obj)] (f))))
+                                                                          (on-open-cb idx gen sock-obj))))))))]
                               (if (:proxy ep)
-                                (-> (open-proxied-socket (:hostname u) (:port u) (:tls? u) (:proxy ep))
-                                    (.then connect-ws)
-                                    (.catch (fn [e] (on-fail-cb idx (or (.-message e) (str e))))))
+                                (let [cancelled? (atom false)
+                                      pre-abort (fn [] (reset! cancelled? true))]
+                                  (swap! connecting-aborts assoc idx pre-abort)
+                                  (-> (open-proxied-socket (:hostname u) (:port u) (:tls? u) (:proxy ep))
+                                      (.then (fn [^js sock]
+                                               (when (identical? (get @connecting-aborts idx) pre-abort)
+                                                 (swap! connecting-aborts dissoc idx))
+                                               (if (or @cancelled? (stale?))
+                                                 (do (when sock (try (.destroy sock) (catch :default _ nil)))
+                                                     (on-fail-cb idx gen "connect superseded"))
+                                                 (connect-ws sock))))
+                                      (.catch (fn [e]
+                                                (when (identical? (get @connecting-aborts idx) pre-abort)
+                                                  (swap! connecting-aborts dissoc idx))
+                                                (on-fail-cb idx gen (or (.-message e) (str e)))))))
                                 (try
                                   (connect-ws nil)
                                   (catch :default e
-                                    (on-fail-cb idx (or (.-message e) (str e)))))))
+                                    (on-fail-cb idx gen (or (.-message e) (str e)))))))
                             (try
                               (let [^js ws (js/WebSocket. (:ws-url ep))
                                     sock-obj {:send! (fn [d] (.send ws d))
                                               :close! (fn [] (.close ws))
                                               :on-close-fn (atom nil)}
-                                    opened? (atom false)]
+                                    opened? (atom false)
+                                    failed? (atom false)
+                                    fail-once! (fn [msg]
+                                                 (when (compare-and-set! failed? false true)
+                                                   (when-not @opened?
+                                                     (on-fail-cb idx gen msg))))
+                                    abort-fn (fn []
+                                               (fail-once! "connect cancelled")
+                                               (try (.close ws) (catch :default _ nil)))]
+                                (swap! connecting-aborts assoc idx abort-fn)
                                 (set! (.-onerror ws) (fn [e]
-                                                       (when-not @opened?
-                                                         (on-fail-cb idx (str e)))))
+                                                       (when (identical? (get @connecting-aborts idx) abort-fn)
+                                                         (swap! connecting-aborts dissoc idx))
+                                                       (fail-once! (str e))))
                                 (set! (.-onopen ws) (fn []
                                                       (reset! opened? true)
-                                                      (set! (.-onmessage ws) (fn [ev] (when (string? (.-data ev)) (on-msg idx sock-obj (.-data ev)))))
-                                                      (set! (.-onclose ws) (fn [] (when-let [f @(:on-close-fn sock-obj)] (f))))
-                                                      (on-open-cb idx sock-obj))))
+                                                      (when (identical? (get @connecting-aborts idx) abort-fn)
+                                                        (swap! connecting-aborts dissoc idx))
+                                                      (if (stale?)
+                                                        (try (.close ws) (catch :default _ nil))
+                                                        (do
+                                                          (set! (.-onmessage ws) (fn [ev] (when (string? (.-data ev)) (on-msg idx sock-obj (.-data ev)))))
+                                                          (set! (.-onclose ws) (fn [] (when-let [f @(:on-close-fn sock-obj)] (f))))
+                                                          (on-open-cb idx gen sock-obj))))))
                               (catch :default e
-                                (on-fail-cb idx (or (.-message e) (str e)))))))
+                                (on-fail-cb idx gen (or (.-message e) (str e))))))))
             on-ep-close (fn [idx sock-obj]
                           (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
                             (swap! open-sockets dissoc idx)
@@ -1578,11 +1642,12 @@
                                    (when (and ep (not @closed?) (not (contains? @fatal-eps idx))
                                               (not (contains? @open-sockets idx)) (not (contains? @connecting-eps idx)))
                                      (swap! connecting-eps conj idx)
-                                     (let [done-ch (chan 1)]
-                                       (open-ep-ws! idx ep
-                                                    (fn [i sock-obj]
-                                                      (if (or @closed? (contains? @fatal-eps i) (contains? @open-sockets i))
-                                                        (do (swap! connecting-eps disj i)
+                                     (let [gen (alloc-connect-gen! idx)
+                                           done-ch (chan 1)]
+                                       (open-ep-ws! idx ep gen
+                                                    (fn [i g sock-obj]
+                                                      (if (or @closed? (contains? @fatal-eps i) (not= (get @connect-gens i) g) (contains? @open-sockets i))
+                                                        (do (when (= (get @connect-gens i) g) (swap! connecting-eps disj i))
                                                             (try ((:close! sock-obj)) (catch :default _ nil))
                                                             (put! done-ch :skipped) (close! done-ch))
                                                         (do
@@ -1594,10 +1659,11 @@
                                                                (catch :default _ nil))
                                                           (emit-joined-status!)
                                                           (put! done-ch :ok) (close! done-ch))))
-                                                    (fn [i _err]
-                                                      (swap! connecting-eps disj i)
-                                                      (when (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps i)) (not (contains? @open-sockets i)))
-                                                        (when-let [sr @schedule-reconnect-fn] (sr i)))
+                                                    (fn [i g _err]
+                                                      (when (= (get @connect-gens i) g)
+                                                        (swap! connecting-eps disj i)
+                                                        (when (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps i)) (not (contains? @open-sockets i)))
+                                                          (when-let [sr @schedule-reconnect-fn] (sr i))))
                                                       (put! done-ch :err) (close! done-ch)))
                                        done-ch))))
             _ (reset! schedule-reconnect-fn
@@ -1677,7 +1743,7 @@
                                          (swap! socket-opened-at dissoc idx)
                                          (try ((:close! s)) (catch :default _ nil))))
                                      (when had-fatal-roster?
-                                       (sync-roster!))
+                                       (handle-feed! {"type" "roster_update" "peers" (union-endpoint-rosters @endpoint-rosters pid)}))
                                      (let [pf (w/json-str {"t" "ping"})
                                            now (js/Date.now)]
                                        (doseq [[idx s] @open-sockets]
@@ -1691,9 +1757,13 @@
                                          (when-let [tm (get @reconnect-timers idx)]
                                            (js/clearTimeout tm)
                                            (swap! reconnect-timers dissoc idx))
+                                         (let [ab (get @connecting-aborts idx)]
+                                           (swap! connecting-aborts dissoc idx)
+                                           (alloc-connect-gen! idx)
+                                           (swap! connecting-eps disj idx)
+                                           (when ab (try (ab) (catch :default _ nil))))
                                          (swap! reconnect-attempts assoc idx 0)
-                                         (when-let [ch (attempt-reconnect! idx)]
-                                           (a/<! ch))))))
+                                         (attempt-reconnect! idx)))))
                                  true))
                       :send-revocation! (fn [tomb] (handle-feed! {"type" "send_revocation" "tombstone" tomb}))
                       :ingest-revocation! (fn [tomb] (handle-feed! {"type" "ingest_revocation" "tombstone" tomb}))
@@ -1748,9 +1818,13 @@
                                   (when-let [t @ping-timer] (js/clearInterval t))
                                   (doseq [[_ t] @reconnect-timers] (js/clearTimeout t))
                                   (reset! reconnect-timers {})
+                                  (doseq [[_ ab] @connecting-aborts] (try (ab) (catch :default _ nil)))
+                                  (reset! connecting-aborts {})
+                                  (reset! connecting-eps #{})
                                   (reset! listeners #{})
                                   (doseq [[_ a] @peers] (when-let [f (:close! a)] (try (f) (catch :default _ nil))))
                                   (reset! peers {})
+                                  (reset! peer-pc-gens {})
                                   (let [leave-frame (w/json-str {"t" "leave"})]
                                     (doseq [[_ sock] @open-sockets]
                                       (try ((:send! sock) leave-frame) (catch :default _ nil))
@@ -1816,11 +1890,12 @@
                                 (close! events))
                               (put! out {:error (or msg "all room endpoints failed")})
                               (close! out)))
-              on-ep-open! (fn [idx sock-obj]
+              on-ep-open! (fn [idx gen sock-obj]
                             (swap! pending-initial #(max 0 (dec %)))
-                            (swap! connecting-eps disj idx)
+                            (when (= (get @connect-gens idx) gen)
+                              (swap! connecting-eps disj idx))
                             (swap! settled inc)
-                            (if (or @closed? (contains? @fatal-eps idx) (contains? @open-sockets idx))
+                            (if (or @closed? (contains? @fatal-eps idx) (not= (get @connect-gens idx) gen) (contains? @open-sockets idx))
                               (try ((:close! sock-obj)) (catch :default _ nil))
                               (do
                                 (reset! (:on-close-fn sock-obj) #(on-ep-close idx sock-obj))
@@ -1835,22 +1910,25 @@
                                 (let [st (js/setTimeout finish-ok! multi-connect-settle-ms)]
                                   (when (and st (.-unref st)) (.unref st))
                                   (reset! settle-timer st)))))
-              on-ep-fail! (fn [idx msg]
+              on-ep-fail! (fn [idx gen msg]
                             (swap! pending-initial #(max 0 (dec %)))
-                            (swap! connecting-eps disj idx)
-                            (swap! settled inc)
-                            (reset! last-err msg)
-                            (if @finished?
-                              (if (and auto-reconnect? (not (contains? @fatal-eps idx)) (not @closed?))
-                                (when-let [sr @schedule-reconnect-fn] (sr idx))
-                                (when (and (empty? @open-sockets) (zero? @pending-initial) (empty? @reconnect-timers) (not @closed?))
-                                  (emit-ws-closed-once!)))
-                              (when (= @settled total)
-                                (if (seq @open-sockets)
-                                  (finish-ok!)
-                                  (finish-err! @last-err)))))]
+                            (if (not= (get @connect-gens idx) gen)
+                              nil
+                              (do
+                                (swap! connecting-eps disj idx)
+                                (swap! settled inc)
+                                (reset! last-err msg)
+                                (if @finished?
+                                  (if (and auto-reconnect? (not (contains? @fatal-eps idx)) (not @closed?))
+                                    (when-let [sr @schedule-reconnect-fn] (sr idx))
+                                    (when (and (empty? @open-sockets) (zero? @pending-initial) (empty? @reconnect-timers) (not @closed?))
+                                      (emit-ws-closed-once!)))
+                                  (when (= @settled total)
+                                    (if (seq @open-sockets)
+                                      (finish-ok!)
+                                      (finish-err! @last-err)))))))]
           (safe-put! {:type :connection-status :status {:state :connecting}})
           (doseq [[idx ep] (map-indexed vector resolved-eps)]
             (swap! connecting-eps conj idx)
-            (open-ep-ws! idx ep on-ep-open! on-ep-fail!)))
+            (open-ep-ws! idx ep (alloc-connect-gen! idx) on-ep-open! on-ep-fail!)))
         out))))))

@@ -11,7 +11,7 @@
 (def ^:private initialized? (atom (some? wasm-mod)))
 (def ^:private browser-mod (atom nil))
 
-(defn- wm []
+(defn- ^js wm []
   (or wasm-mod @browser-mod
       (throw (ex-info "ap2p-cljs WASM not initialized; call init! first"
                       {:error :not-initialized}))))
@@ -139,18 +139,18 @@
   (-close! [this])
   (-closed? [this]))
 
-(defn- ensure-open! [kind closed-atom raw]
+(defn- ^js ensure-open! [kind closed-atom ^js raw]
   (when @closed-atom
     (throw (ex-info (str kind " is closed") {:error :closed :kind kind})))
   raw)
 
-(defn- make-free! [closed-atom raw]
+(defn- make-free! [closed-atom ^js raw]
   (fn []
     (when (compare-and-set! closed-atom false true)
       (.free raw))
     nil))
 
-(deftype OpaqueHandle [kind raw closed-atom]
+(deftype OpaqueHandle [kind ^js raw closed-atom]
   Closeable
   (-close! [_] (when (compare-and-set! closed-atom false true) (.free raw)) nil)
   (-closed? [_] @closed-atom)
@@ -164,12 +164,12 @@
 (defn wrap-handle [kind raw]
   (OpaqueHandle. kind raw (atom false)))
 
-(defn unwrap-handle [kind h]
+(defn ^js unwrap-handle [kind h]
   (when-not (instance? OpaqueHandle h)
     (throw (ex-info (str "expected " kind " handle") {:error :invalid-handle :kind kind})))
   (ensure-open! kind (.-closed_atom ^OpaqueHandle h) (.-raw ^OpaqueHandle h)))
 
-(defn consume-handle! [kind h]
+(defn ^js consume-handle! [kind h]
   (let [raw (unwrap-handle kind h)]
     (reset! (.-closed_atom ^OpaqueHandle h) true)
     raw))
@@ -188,7 +188,7 @@
 (defn namespace-config
   ([ns-str] (namespace-config ns-str {}))
   ([ns-str {:keys [channel-label storage-prefix]}]
-   (let [W (.-WasmNamespaceConfig (wm))]
+   (let [^js W (.-WasmNamespaceConfig (wm))]
      (wrap-handle :config (W. ns-str channel-label storage-prefix)))))
 
 (defn config-info [cfg-h]
@@ -284,7 +284,7 @@
                                                     min-valid-serial)))
 
 (defn make-revocation-store []
-  (let [W (.-WasmRevocationStore (wm))]
+  (let [^js W (.-WasmRevocationStore (wm))]
     (wrap-handle :revocation-store (W.))))
 
 (defn revocation-store-from-json [cfg-h s]
@@ -402,7 +402,7 @@
     (wrap-handle :secret raw)))
 
 (defn parse-multi-invite-fragment [fragment param]
-  (when-let [data (.wasm_parse_multi_invite_fragment (wm) fragment param)]
+  (when-let [^js data (.wasm_parse_multi_invite_fragment (wm) fragment param)]
     (try
       {:secret (wrap-handle :secret (.take_secret data))
        :endpoints (vec (parse-json-raw (.endpoints_json data)))}
@@ -439,7 +439,7 @@
   (parse-json-raw (.wasm_parse_public_bundle_b64url (wm) s)))
 
 (defn make-guard []
-  (let [W (.-WasmSealedStateGuard (wm))]
+  (let [^js W (.-WasmSealedStateGuard (wm))]
     (wrap-handle :guard (W.))))
 
 (defn guard-for-slot [slot]
@@ -501,7 +501,7 @@
    (session-accept cfg-h me-h envelope-bytes context my-id nil))
   ([cfg-h me-h envelope-bytes context my-id {:keys [now-unix-s revocations]}]
    (let [eff-now (or now-unix-s (js/Math.floor (/ (js/Date.now) 1000)))]
-     (when-let [res (if revocations
+     (when-let [^js res (if revocations
                       (.accept_with_revocations (.-WasmSession (wm))
                                                 (unwrap-handle :config cfg-h)
                                                 (unwrap-handle :private-bundle me-h)
@@ -608,7 +608,7 @@
    (session-import-sealed cfg-h storage-key-bytes blob-bytes expected-guard-h nil))
   ([cfg-h storage-key-bytes blob-bytes expected-guard-h {:keys [now-unix-s revocations]}]
    (let [eff-now (or now-unix-s (js/Math.floor (/ (js/Date.now) 1000)))
-         res (if revocations
+         ^js res (if revocations
                (.import_sealed_with_revocations (.-WasmSession (wm))
                                                 (unwrap-handle :config cfg-h)
                                                 (vec->u8 storage-key-bytes)
@@ -635,7 +635,7 @@
   (let [mode (name (or (:mode rotation) :daily-utc))
         mode-str (str/replace mode "-" "_")
         lookback (if (= mode-str "daily_utc") (or (:lookback-days rotation) 7) 0)
-        W (.-WasmMailboxEngine (wm))]
+        ^js W (.-WasmMailboxEngine (wm))]
     (wrap-handle :mailbox-engine (W. (unwrap-handle :config cfg-h) (unwrap-handle :secret sec-h) mode-str lookback))))
 
 (defn mbx-build-deposit [mbx-h now-s inner-json]
@@ -704,7 +704,7 @@
   ([cfg-h sec-h self-peer-id id-h ip-privacy has-turn? limits now-ms]
    (make-room-engine cfg-h sec-h self-peer-id id-h ip-privacy has-turn? limits nil now-ms))
   ([cfg-h sec-h self-peer-id id-h ip-privacy has-turn? limits cover-traffic now-ms]
-   (let [W (.-WasmRoomEngine (wm))
+   (let [^js W (.-WasmRoomEngine (wm))
          id-raw (when id-h (.clone_handle (unwrap-handle :identity id-h)))
          privacy-str (str/replace (name (or ip-privacy :trusted-direct)) "-" "_")
          merged-limits (when (or limits cover-traffic)
@@ -842,7 +842,7 @@
 (defn mailbox-buckets-for-read [unix-s mode lookback] (parse-json-raw (.wasm_mailbox_buckets_for_read_json (wm) unix-s mode lookback)))
 (defn seal-mailbox-blob [cfg-h mbx-id k-mbx iv inner-json] (u8->vec (.wasm_seal_mailbox_blob (wm) (unwrap-handle :config cfg-h) mbx-id (vec->u8 k-mbx) (vec->u8 iv) inner-json)))
 (defn open-mailbox-blob [cfg-h mbx-id k-mbx blob depth] (.wasm_open_mailbox_blob (wm) (unwrap-handle :config cfg-h) mbx-id (vec->u8 k-mbx) (vec->u8 blob) depth))
-(defn make-replay-window [] (let [W (.-WasmReplayWindow (wm))] (wrap-handle :replay (W.))))
+(defn make-replay-window [] (let [^js W (.-WasmReplayWindow (wm))] (wrap-handle :replay (W.))))
 (defn replay-open-control [rw-h cfg-h room-id from to k-sig env-json depth] (.open_control (unwrap-handle :replay rw-h) (unwrap-handle :config cfg-h) room-id from to (vec->u8 k-sig) env-json depth))
 (defn kem-from-seed [seed] (wrap-handle :kem (.from_seed (.-WasmEphemeralRoomKem (wm)) (vec->u8 seed))))
 (defn unwrap-skey [cfg-h room-id from to kem-h skey-map]
@@ -855,7 +855,7 @@
   (when-let [u8 (.open_data_binary (unwrap-handle :skey-in sk-h) (unwrap-handle :config cfg-h) room-id from (vec->u8 frame))]
     (u8->vec u8)))
 (defn split-chunks [enc payload slice-size] (parse-json-raw (.wasm_split_into_chunks_json (wm) enc (vec->u8 payload) slice-size)))
-(defn make-reassembler [max-conc max-bytes max-age-ms] (let [W (.-WasmChunkReassembler (wm))] (wrap-handle :reasm (W. max-conc max-bytes max-age-ms))))
+(defn make-reassembler [max-conc max-bytes max-age-ms] (let [^js W (.-WasmChunkReassembler (wm))] (wrap-handle :reasm (W. max-conc max-bytes max-age-ms))))
 (defn reassembler-push [re-h now-ms chunk-map]
   (let [r (parse-json-raw (.push_json (unwrap-handle :reasm re-h) now-ms (json-str chunk-map)))]
     (case (get r "status")
@@ -969,7 +969,7 @@
      :salt (b64->vec (get m "salt_b64"))}))
 
 (defn make-sframe-sender [mk-h stream-slot]
-  (let [W (.-WasmSFrameSender (wm))]
+  (let [^js W (.-WasmSFrameSender (wm))]
     (wrap-handle :sframe-tx (if mk-h
                               (W. (unwrap-handle :media-key mk-h) stream-slot)
                               (.new_empty W stream-slot)))))
@@ -984,7 +984,7 @@
   (u8->vec (.seal (unwrap-handle :sframe-tx tx-h) (vec->u8 frame) (vec->u8 meta) prefix-len)))
 
 (defn make-sframe-receiver [sender-peer-id]
-  (let [W (.-WasmSFrameReceiver (wm))]
+  (let [^js W (.-WasmSFrameReceiver (wm))]
     (wrap-handle :sframe-rx (W. sender-peer-id))))
 (defn sframe-receiver-install! [rx-h mk-h now-ms purge-prior?]
   (boolean (.install_epoch (unwrap-handle :sframe-rx rx-h) (unwrap-handle :media-key mk-h) now-ms (boolean purge-prior?))))

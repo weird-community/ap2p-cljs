@@ -25,6 +25,37 @@
     (set? x) (every? pure-clj? x)
     :else false))
 
+(defn- node-fs-mkdtemp [prefix]
+  (let [^js fs (js/require "node:fs")
+        ^js os (js/require "node:os")
+        ^js path (js/require "node:path")]
+    (.mkdtempSync fs (.join path (.tmpdir os) prefix))))
+
+(defn- node-key-mode [dir name-str]
+  (let [^js fs (js/require "node:fs")
+        ^js path (js/require "node:path")
+        ^js crypto (js/require "node:crypto")
+        key-hash (.digest (.update (.createHash crypto "sha256") name-str "utf8") "hex")
+        key-path (.join path dir (str key-hash ".key"))]
+    {:path key-path :mode (bit-and 0777 (.-mode (.statSync fs key-path)))}))
+
+(defn- node-chmod! [p mode]
+  (let [^js fs (js/require "node:fs")]
+    (.chmodSync fs p mode)))
+
+(defn- node-rm-rf! [dir]
+  (let [^js fs (js/require "node:fs")]
+    (.rmSync fs dir #js {:recursive true :force true})))
+
+(defn- node-close! [^js s]
+  (.close s))
+
+(defn- node-send! [^js ws s]
+  (.send ws s))
+
+(defn- node-port [^js srv]
+  (.-port (.address srv)))
+
 (deftest redacted-printing-purity-and-close-guards
   (let [c (cfg/namespace-config "org.example.cljs-test/v1")
         sec (id/generate-secret)
@@ -79,22 +110,17 @@
         (let [rolled (a/<! (sess/load-session! wc "s1" latest))]
           (is (some? (:error rolled))))
         ;; Node 0600 keyfile check
-        (let [fs (js/require "node:fs")
-              os (js/require "node:os")
-              path (js/require "node:path")
-              crypto (js/require "node:crypto")
-              dir (.mkdtempSync fs (.join path (.tmpdir os) "ap2p-cljs-fc-"))]
+        (let [dir (node-fs-mkdtemp "ap2p-cljs-fc-")]
           (try
             (let [fc (sess/open-file-custody! dir c)
                   g2 (sess/make-guard)
                   sr (a/<! (sess/save-session! fc "s2" alice g2))
-                  key-hash (.digest (.update (.createHash crypto "sha256") "acme-cljs-store" "utf8") "hex")
-                  key-path (.join path dir (str key-hash ".key"))]
+                  {:keys [path mode]} (node-key-mode dir "acme-cljs-store")]
               (is (true? (:ok sr)))
-              (is (= 0600 (bit-and 0777 (.-mode (.statSync fs key-path)))))
-              (.chmodSync fs key-path 0644)
+              (is (= 0600 mode))
+              (node-chmod! path 0644)
               (is (thrown? js/Error (sess/open-file-custody! dir c))))
-            (finally (.rmSync fs dir #js {:recursive true :force true}))))
+            (finally (node-rm-rf! dir))))
         (sess/close! latest)
         (sess/close! g)
         (sess/close! alice)
@@ -133,8 +159,8 @@
                  (.listen proxy 0 "127.0.0.1"
                           (fn []
                             (a/go
-                              (let [tport (.-port (.address target))
-                                    pport (.-port (.address proxy))
+                              (let [tport (node-port target)
+                                    pport (node-port proxy)
                                     c (cfg/namespace-config "org.example.socks/v1")
                                     sec (id/generate-secret)
                                     m (mbx/connect {:base-url (str "http://hidden.example.invalid:" tport)
@@ -148,8 +174,8 @@
                                 (mbx/close! m)
                                 (id/close! sec)
                                 (cfg/close! c)
-                                (.close proxy)
-                                (.close target)
+                                (node-close! proxy)
+                                (node-close! target)
                                 (done))))))))))
 
 (deftest trusted-direct-mixed-room-isolation
@@ -178,7 +204,7 @@
       (.once wss "listening"
              (fn []
                (a/go
-                 (let [port (.-port (.address wss))
+                 (let [port (node-port wss)
                        ws-url (str "ws://127.0.0.1:" port "/ws")
                        c (cfg/namespace-config "org.example.cljs-iso/v1")
                        sec (id/generate-secret)
@@ -206,5 +232,5 @@
                    (room/leave! rc)
                    (id/close! sec)
                    (cfg/close! c)
-                   (.close wss)
+                   (node-close! wss)
                    (done))))))))

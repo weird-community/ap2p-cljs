@@ -346,7 +346,7 @@
                             :meta (when (seq (:metadata opts)) (clj->js (:metadata opts)))
                             :now (or (:now-ms opts) (js/Date.now))}))))))
 
-(defn- attach-proxy-pipe! [ctrl ^js readable ^js writable o]
+(defn- attach-proxy-pipe! [ctrl ^js readable ^js writable ^js o]
   (let [ts (js/TransformStream.
             #js {:transform (fn [^js frame ^js controller]
                               (if @(:closed? ctrl)

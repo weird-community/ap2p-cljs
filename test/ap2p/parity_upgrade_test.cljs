@@ -9,7 +9,7 @@
 
 (defn- start-relay! [get-reject-code]
   (let [WS (js/require "ws")
-        wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
+        ^js wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
         rooms (atom {})]
     (js/Promise.
      (fn [resolve]
@@ -21,7 +21,7 @@
                          (let [joined (atom nil)]
                            (.on ws "message"
                                 (fn [data]
-                                  (let [msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
+                                  (let [^js msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
                                     (when msg
                                       (case (.-t msg)
                                         "join"
@@ -137,6 +137,74 @@
         (a/<! (a/timeout 200))
         (is (true? @joined?))
         (room/leave! r)
+        ((:close! relay))
+        (id/close! sec)
+        (cfg/close! c)
+        (done)))))
+
+(defn- destroy-sock! [^js s]
+  (.destroy s))
+
+(defn- close-srv! [^js s]
+  (.close s))
+
+(defn- make-fwd-server [relay-port stall? active]
+  (let [^js net (js/require "node:net")]
+    (.createServer net
+                   (fn [^js client]
+                     (swap! active conj client)
+                     (.on client "close" #(swap! active disj client))
+                     (if @stall?
+                       (.on client "error" (fn [_] nil))
+                       (let [^js up (.connect net relay-port "127.0.0.1")]
+                         (swap! active conj up)
+                         (.on up "close" #(swap! active disj up))
+                         (.pipe client up)
+                         (.pipe up client)
+                         (.on client "error" #(.destroy up))
+                         (.on up "error" #(.destroy client))))))))
+
+(defn- listen-fwd! [^js fwd]
+  (let [ch (a/chan 1)]
+    (.listen fwd 0 "127.0.0.1"
+             #(do (a/put! ch (.-port (.address fwd))) (a/close! ch)))
+    ch))
+
+(defn- start-relay-ch []
+  (let [ch (a/chan 1)]
+    (.then (start-relay! (constantly nil))
+           (fn [r] (a/put! ch r) (a/close! ch)))
+    ch))
+
+(deftest wake-cancels-stalled-in-flight-connect
+  (async done
+    (a/go
+      (let [relay (a/<! (start-relay-ch))
+            relay-port (js/Number (.-port (js/URL. (:url relay))))
+            stall? (atom false)
+            active (atom #{})
+            fwd (make-fwd-server relay-port stall? active)
+            fwd-port (a/<! (listen-fwd! fwd))
+            c (cfg/namespace-config "org.example.cljs-stall/v1")
+            sec (id/generate-secret)
+            r (:room (a/<! (room/join {:ws-url (str "ws://127.0.0.1:" fwd-port "/ws") :config c :secret sec :ip-privacy :ws-only})))
+            joined-ch (a/chan 4)]
+        (room/subscribe! r (fn [ev]
+                             (when (and (= :connection-status (:type ev))
+                                        (= :joined (get-in ev [:status :state])))
+                               (a/put! joined-ch true))))
+        (reset! stall? true)
+        (doseq [s @active] (destroy-sock! s))
+        (a/<! (a/timeout 900))
+        (reset! stall? false)
+        (let [t0 (js/Date.now)]
+          (a/<! (room/wake! r))
+          (let [[v _] (a/alts! [joined-ch (a/timeout 2500)])]
+            (is (true? v))
+            (is (< (- (js/Date.now) t0) 2500))))
+        (room/leave! r)
+        (doseq [s @active] (destroy-sock! s))
+        (close-srv! fwd)
         ((:close! relay))
         (id/close! sec)
         (cfg/close! c)

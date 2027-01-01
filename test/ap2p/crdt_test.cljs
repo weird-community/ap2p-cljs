@@ -179,27 +179,102 @@
         (.catch (fn [e] (a/put! ch {:error (or (.-message e) (str e))}) (a/close! ch))))
     ch))
 
+(defn- y-text-insert! [^js doc name idx s]
+  (.insert (.getText doc name) idx s))
+
+(defn- y-text-str [^js doc name]
+  (.toString (.getText doc name)))
+
+(defn- y-map-set! [^js doc name k v]
+  (.set (.getMap doc name) k v))
+
+(defn- y-map-get [^js doc name k]
+  (.get (.getMap doc name) k))
+
+(defn- y-encode-update [^js Y doc]
+  (.encodeStateAsUpdate Y doc))
+
+(defn- y-new-doc [^js Y]
+  (new (.-Doc Y)))
+
+(defn- y-new-awareness [^js aw-mod doc]
+  (new (.-Awareness aw-mod) doc))
+
+(defn- y-aw-set-local! [^js aw k v]
+  (.setLocalStateField aw k v))
+
+(defn- y-aw-user-name [^js aw1 ^js aw2]
+  (when-let [^js s (.get (.getStates aw2) (.-clientID aw1))]
+    (.-name (.-user s))))
+
+(defn- am-init [^js AM]
+  (.init AM))
+
+(defn- am-from-peer2 [^js d]
+  (.-fromPeer2 d))
+
+(defn- am-from-cljs [^js d]
+  (.-fromCljs d))
+
+(defn- js-str-repeat [^js s n]
+  (.repeat s n))
+
+(defn- js-len [^js s]
+  (.-length s))
+
+(defn- make-js-cfg [^js js-sdk ns]
+  (new (.-NamespaceConfig js-sdk) ns))
+
+(defn- make-js-sec [^js js-sdk b64]
+  (.fromBase64Url (.-RoomSecret js-sdk) b64))
+
+(defn- js-connect-room [^js js-sdk opts]
+  (.connect (.-Room js-sdk) opts))
+
+(defn- js-verified-len [^js r2]
+  (.-length (.verifiedPeers r2)))
+
+(defn- make-js-yjs [^js js-sdk opts]
+  (let [^js p (new (.-YjsProvider js-sdk) opts)]
+    {:close! #(.close p)}))
+
+(defn- make-js-am [^js js-sdk opts]
+  (let [^js p (new (.-AutomergeProvider js-sdk) opts)]
+    {:change! #(.change p %)
+     :doc #(.-doc p)
+     :cursor-for (fn [pid]
+                   (when-let [^js s (.get (.getRemoteAwareness p) pid)]
+                     (.-cursor s)))
+     :close! #(.close p)}))
+
+(defn- js-close! [^js x] (.close x))
+(defn- js-dispose! [^js x] (.dispose x))
+(defn- js-init-wasm [^js x] (.initWasm x))
+
+(defn- resolve-js-interop []
+  (let [^js fs (js/require "node:fs")
+        ^js path (js/require "node:path")
+        sdk-root (.resolve path js/__dirname "..")
+        monorepo? (and (.existsSync fs (.resolve path sdk-root ".." ".." "Cargo.toml"))
+                       (not (.existsSync fs (.join path sdk-root "spec" "vectors"))))
+        require-js? (= "1" (.. js/process -env -AP2P_REQUIRE_JS_INTEROP))
+        want-js? (or require-js? monorepo?)
+        js-idx (.resolve path sdk-root ".." "ap2p-js" "dist" "index.js")]
+    (when want-js?
+      (if (.existsSync fs js-idx)
+        (try {:sdk (js/require js-idx)}
+             (catch :default e {:error (or (.-message e) (str e))}))
+        {:error (str "missing built ap2p-js bundle at " js-idx)}))))
+
 (deftest yjs-and-automerge-live-and-offline-sync
   (async done
     (a/go
       (let [Y (js/require "yjs")
             aw-mod (js/require "y-protocols/awareness")
             AM (js/require "@automerge/automerge")
-            fs (js/require "node:fs")
-            path (js/require "node:path")
-            sdk-root (.resolve path js/__dirname "..")
-            monorepo? (and (.existsSync fs (.resolve path sdk-root ".." ".." "Cargo.toml"))
-                           (not (.existsSync fs (.join path sdk-root "spec" "vectors"))))
-            require-js? (= "1" (.. js/process -env -AP2P_REQUIRE_JS_INTEROP))
-            want-js? (or require-js? monorepo?)
-            js-idx (.resolve path sdk-root ".." "ap2p-js" "dist" "index.js")
-            js-load (when want-js?
-                      (if (.existsSync fs js-idx)
-                        (try {:sdk (js/require js-idx)}
-                             (catch :default e {:error (or (.-message e) (str e))}))
-                        {:error (str "missing built ap2p-js bundle at " js-idx)}))
+            js-load (resolve-js-interop)
             js-sdk (:sdk js-load)
-            init-res (when js-sdk (a/<! (<!p (.initWasm js-sdk))))]
+            init-res (when js-sdk (a/<! (<!p (js-init-wasm js-sdk))))]
         (if (or (:error js-load) (:error init-res))
           (do
             (is (nil? (:error js-load)) (str "ap2p-js load failed: " (:error js-load)))
@@ -215,30 +290,23 @@
                   sec (id/generate-secret)
                   r1 (:room (a/<! (room/join {:ws-url (:ws-url relay) :config c :secret sec :ip-privacy :ws-only})))
                   peer2 (if js-sdk
-                          (let [js-cfg (new (.-NamespaceConfig js-sdk) "org.example.cljs-crdt/v1")
-                                js-sec (.fromBase64Url (.-RoomSecret js-sdk) (id/secret->b64url sec))
-                                r2 (:ok (a/<! (<!p (.connect (.-Room js-sdk) #js {:wsUrl (:ws-url relay) :config js-cfg :secret js-sec :ipPrivacy "ws_only"}))))]
-                            {:verified-count (fn [] (.-length (.verifiedPeers r2)))
+                          (let [js-cfg (make-js-cfg js-sdk "org.example.cljs-crdt/v1")
+                                js-sec (make-js-sec js-sdk (id/secret->b64url sec))
+                                r2 (:ok (a/<! (<!p (js-connect-room js-sdk #js {:wsUrl (:ws-url relay) :config js-cfg :secret js-sec :ipPrivacy "ws_only"}))))]
+                            {:verified-count #(js-verified-len r2)
                              :connect-yjs! (fn [doc aw]
-                                             (let [p (new (.-YjsProvider js-sdk) #js {:doc doc :Y Y :room r2 :docId "interop-y" :awareness aw :awarenessProtocol aw-mod})]
-                                               {:close! #(.close p)}))
+                                             (make-js-yjs js-sdk #js {:doc doc :Y Y :room r2 :docId "interop-y" :awareness aw :awarenessProtocol aw-mod}))
                              :connect-automerge! (fn []
-                                                   (let [p (new (.-AutomergeProvider js-sdk) #js {:Automerge AM :doc (.init AM) :room r2 :docId "interop-am"})]
-                                                     {:change! #(.change p %)
-                                                      :doc #(.-doc p)
-                                                      :cursor-for (fn [pid]
-                                                                    (when-let [s (.get (.getRemoteAwareness p) pid)]
-                                                                      (.-cursor s)))
-                                                      :close! #(.close p)}))
-                             :close-room! #(.close r2)
-                             :dispose! (fn [] (.dispose js-sec) (.dispose js-cfg))})
+                                                   (make-js-am js-sdk #js {:Automerge AM :doc (am-init AM) :room r2 :docId "interop-am"}))
+                             :close-room! #(js-close! r2)
+                             :dispose! (fn [] (js-dispose! js-sec) (js-dispose! js-cfg))})
                           (let [r2 (:room (a/<! (room/join {:ws-url (:ws-url relay) :config c :secret sec :ip-privacy :ws-only})))]
                             {:verified-count (fn [] (count (room/verified-peers r2)))
                              :connect-yjs! (fn [doc aw]
                                              (let [p (crdt/connect-yjs! {:doc doc :Y Y :room r2 :doc-id "interop-y" :awareness aw :awareness-protocol aw-mod})]
                                                {:close! #(crdt/close! p)}))
                              :connect-automerge! (fn []
-                                                   (let [p (crdt/connect-automerge! {:Automerge AM :doc (.init AM) :room r2 :doc-id "interop-am"})]
+                                                   (let [p (crdt/connect-automerge! {:Automerge AM :doc (am-init AM) :room r2 :doc-id "interop-am"})]
                                                      {:change! #(crdt/automerge-change! p %)
                                                       :doc #(crdt/automerge-doc p)
                                                       :cursor-for (fn [pid] (:cursor (get (crdt/remote-awareness p) pid)))
@@ -246,36 +314,35 @@
                              :close-room! #(room/leave! r2)
                              :dispose! (fn [])}))
                   ;; 1) Live Yjs over Room
-                  d1 (new (.-Doc Y))
-                  d2 (new (.-Doc Y))
-                  a1 (new (.-Awareness aw-mod) d1)
-                  a2 (new (.-Awareness aw-mod) d2)
+                  d1 (y-new-doc Y)
+                  d2 (y-new-doc Y)
+                  a1 (y-new-awareness aw-mod d1)
+                  a2 (y-new-awareness aw-mod d2)
                   p1 (crdt/connect-yjs! {:doc d1 :Y Y :room r1 :doc-id "interop-y" :awareness a1 :awareness-protocol aw-mod})
                   p2 ((:connect-yjs! peer2) d2 a2)
                   _ (is (true? (a/<! (wait-for #(and (= 1 (count (room/verified-peers r1)))
                                                      (= 1 ((:verified-count peer2))))
                                                5000))))
-                  _ (.insert (.getText d1 "t") 0 "cljs+")
-                  _ (.insert (.getText d2 "t") 0 "peer2+")
-                  _ (.setLocalStateField a1 "user" #js {:name "cljs-peer"})
-                  _ (is (true? (a/<! (wait-for #(let [t1 (.toString (.getText d1 "t"))
-                                                      t2 (.toString (.getText d2 "t"))]
+                  _ (y-text-insert! d1 "t" 0 "cljs+")
+                  _ (y-text-insert! d2 "t" 0 "peer2+")
+                  _ (y-aw-set-local! a1 "user" #js {:name "cljs-peer"})
+                  _ (is (true? (a/<! (wait-for #(let [t1 (y-text-str d1 "t")
+                                                      t2 (y-text-str d2 "t")]
                                                   (and (= t1 t2)
                                                        (contains? #{"cljs+peer2+" "peer2+cljs+"} t1)))
                                                5000))))
-                  _ (is (true? (a/<! (wait-for #(when-let [s (.get (.getStates a2) (.-clientID a1))]
-                                                  (= "cljs-peer" (.-name (.-user s))))
+                  _ (is (true? (a/<! (wait-for #(= "cljs-peer" (y-aw-user-name a1 a2))
                                                5000))))
                   _ (crdt/close! p1)
                   _ ((:close! p2))
                   ;; 2) Live Automerge over Room
-                  am1 (crdt/connect-automerge! {:Automerge AM :doc (.init AM) :room r1 :doc-id "interop-am"})
+                  am1 (crdt/connect-automerge! {:Automerge AM :doc (am-init AM) :room r1 :doc-id "interop-am"})
                   am2 ((:connect-automerge! peer2))
                   _ (crdt/automerge-change! am1 (fn [^js d] (set! (.-fromCljs d) "yes")))
                   _ ((:change! am2) (fn [^js d] (set! (.-fromPeer2 d) "yes")))
                   _ (crdt/set-awareness! am1 {:cursor 7})
-                  _ (is (true? (a/<! (wait-for #(and (= "yes" (.-fromPeer2 (crdt/automerge-doc am1)))
-                                                     (= "yes" (.-fromCljs ((:doc am2)))))
+                  _ (is (true? (a/<! (wait-for #(and (= "yes" (am-from-peer2 (crdt/automerge-doc am1)))
+                                                     (= "yes" (am-from-cljs ((:doc am2)))))
                                                5000))))
                   _ (is (true? (a/<! (wait-for #(= 7 ((:cursor-for am2) (room/peer-id r1)))
                                                5000))))
@@ -288,17 +355,17 @@
                   sec2 (id/generate-secret)
                   m1 (mbx/connect {:base-url (:base-url mbx-srv) :config c :secret sec2})
                   m2 (mbx/connect {:base-url (:base-url mbx-srv) :config c :secret sec2})
-                  big1 (new (.-Doc Y))
-                  big2 (new (.-Doc Y))
+                  big1 (y-new-doc Y)
+                  big2 (y-new-doc Y)
                   bp1 (crdt/connect-yjs! {:doc big1 :Y Y :mailbox m1 :doc-id "big-blob" :blob-store store :batch-interval-ms 5000})
                   bp2 (crdt/connect-yjs! {:doc big2 :Y Y :mailbox m2 :doc-id "big-blob" :blob-store store :batch-interval-ms 5000})
-                  _ (.insert (.getText big1 "t") 0 (.repeat "A" 70000))
+                  _ (y-text-insert! big1 "t" 0 (js-str-repeat "A" 70000))
                   _ (a/<! (crdt/flush-mailbox! bp1))
                   _ (is (= 1 @puts))
                   sync-res (a/<! (crdt/sync-mailbox! bp2))
                   _ (is (= 1 (:applied sync-res)))
                   _ (is (= 1 @gets))
-                  _ (is (= 70000 (.-length (.toString (.getText big2 "t")))))
+                  _ (is (= 70000 (js-len (y-text-str big2 "t"))))
                   _ (crdt/close! bp1)
                   _ (crdt/close! bp2)
                   _ (mbx/close! m1)
@@ -307,15 +374,15 @@
                   sec3 (id/generate-secret)
                   ms1 (mbx/connect {:base-url (:base-url mbx-srv) :config c :secret sec3})
                   ms2 (mbx/connect {:base-url (:base-url mbx-srv) :config c :secret sec3})
-                  s1 (new (.-Doc Y))
-                  s2 (new (.-Doc Y))
+                  s1 (y-new-doc Y)
+                  s2 (y-new-doc Y)
                   sp1 (crdt/connect-yjs! {:doc s1 :Y Y :mailbox ms1 :doc-id "big-seg" :batch-interval-ms 5000 :max-inline-bytes 40000})
                   sp2 (crdt/connect-yjs! {:doc s2 :Y Y :mailbox ms2 :doc-id "big-seg" :batch-interval-ms 5000 :max-inline-bytes 40000})
-                  _ (.insert (.getText s1 "t") 0 (.repeat "B" 75000))
+                  _ (y-text-insert! s1 "t" 0 (js-str-repeat "B" 75000))
                   _ (a/<! (crdt/flush-mailbox! sp1))
                   sres (a/<! (crdt/sync-mailbox! sp2))
                   _ (is (= 1 (:applied sres)))
-                  _ (is (= 75000 (.-length (.toString (.getText s2 "t")))))
+                  _ (is (= 75000 (js-len (y-text-str s2 "t"))))
                   _ (crdt/close! sp1)
                   _ (crdt/close! sp2)
                   _ (mbx/close! ms1)
@@ -340,16 +407,16 @@
             m2 (mbx/connect {:base-url (:base-url mbx-srv) :config c :secret sec})
             bad-frame (crdt/encode-frame {:engine :yjs :kind :mailbox-delta :doc-id "res" :body [0xff 0xff]})
             _ (a/<! (mbx/deposit-bytes! m1 bad-frame))
-            src (new (.-Doc Y))
-            _ (.set (.getMap src "m") "ok" true)
-            upd (js->clj (js/Array.from (.encodeStateAsUpdate Y src)))
+            src (y-new-doc Y)
+            _ (y-map-set! src "m" "ok" true)
+            upd (js->clj (js/Array.from (y-encode-update Y src)))
             good-frame (crdt/encode-frame {:engine :yjs :kind :mailbox-delta :doc-id "res" :body upd})
             _ (a/<! (mbx/deposit-bytes! m1 good-frame))
-            dst (new (.-Doc Y))
+            dst (y-new-doc Y)
             p (crdt/connect-yjs! {:doc dst :Y Y :mailbox m2 :doc-id "res" :batch-interval-ms 5000})
             sres (a/<! (crdt/sync-mailbox! p))]
         (is (= 1 (:applied sres)))
-        (is (true? (.get (.getMap dst "m") "ok")))
+        (is (true? (y-map-get dst "m" "ok")))
         (is (thrown? js/Error (crdt/automerge-doc p)))
         (crdt/close! p)
         (mbx/close! m1)

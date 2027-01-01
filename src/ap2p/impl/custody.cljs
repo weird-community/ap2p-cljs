@@ -22,9 +22,9 @@
 (defn- unix? []
   (not= (.-platform js/process) "win32"))
 
-(defn- check-file-safe! [fs path-str expected-dir?]
+(defn- check-file-safe! [^js fs path-str expected-dir?]
   (when (unix?)
-    (let [st (.lstatSync fs path-str)
+    (let [^js st (.lstatSync fs path-str)
           mode (bit-and 0777 (.-mode st))]
       (when (.isSymbolicLink st)
         (throw (ex-info "custody path must not be a symlink" {:error :symlink})))
@@ -39,7 +39,7 @@
                  (not= (.-uid st) (.getuid js/process)))
         (throw (ex-info "custody owner mismatch" {:error :bad-owner}))))))
 
-(defn- write-private-atomic! [fs path crypto target data]
+(defn- write-private-atomic! [^js fs ^js path ^js crypto target data]
   (let [parent (.dirname path target)
         suffix (.toString (.randomBytes crypto 16) "hex")
         tmp (.join path parent (str "." (.basename path target) "." suffix ".tmp"))

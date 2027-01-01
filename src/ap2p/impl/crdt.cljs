@@ -591,7 +591,7 @@
 
 (defn connect-yjs!
   "Binds a Yjs doc (+ optional awareness) to an AP2P room and/or mailbox."
-  [{:keys [doc Y room mailbox doc-id awareness awareness-protocol blob-store allow-wire-blob-urls?
+  [{:keys [^js doc ^js Y room mailbox doc-id ^js awareness ^js awareness-protocol blob-store allow-wire-blob-urls?
            batch-interval-ms max-inline-bytes compact-every-updates max-snapshot-segments
            poll-interval-ms sync-on-start?]
     :or {doc-id "default"
@@ -890,7 +890,7 @@
 
 (defn connect-automerge!
   "Binds an Automerge doc to an AP2P room and/or mailbox."
-  [{:keys [Automerge doc room mailbox doc-id blob-store allow-wire-blob-urls?
+  [{:keys [^js Automerge doc room mailbox doc-id blob-store allow-wire-blob-urls?
            batch-interval-ms max-inline-bytes compact-every-updates max-snapshot-segments
            poll-interval-ms sync-on-start?]
     :or {doc-id "default"

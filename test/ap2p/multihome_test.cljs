@@ -9,7 +9,7 @@
 
 (defn- start-relay! []
   (let [WS (js/require "ws")
-        wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
+        ^js wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
         rooms (atom {})]
     (js/Promise.
      (fn [resolve]
@@ -21,7 +21,7 @@
                          (let [joined (atom nil)]
                            (.on ws "message"
                                 (fn [data]
-                                  (let [msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
+                                  (let [^js msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
                                     (when msg
                                       (case (.-t msg)
                                         "join"
@@ -202,7 +202,7 @@
   (async done
     (a/go
       (let [WS (js/require "ws")
-            wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
+            ^js wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
             clients (atom {})
             sig-count (atom 0)
             url (a/<! (let [ch (a/chan 1)]
@@ -214,7 +214,7 @@
                                           (let [pid (atom nil)]
                                             (.on ws "message"
                                                  (fn [data]
-                                                   (let [msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
+                                                   (let [^js msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
                                                      (when msg
                                                        (case (.-t msg)
                                                          "join" (let [p (.-peer msg)
