@@ -316,3 +316,101 @@
         (id/close! sec)
         (cfg/close! c)
         (.close server #(done))))))
+
+(def ^:private retrust-offer-sdp
+  "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\na=setup:actpass\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.1\r\na=candidate:1 1 udp 2122260223 198.51.100.1 54321 typ host\r\n")
+
+(def ^:private retrust-ans-sdp
+  "v=0\r\no=- 2 1 IN IP4 198.51.100.2\r\ns=-\r\nt=0 0\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 20:21:22:23:24:25:26:27:28:29:2A:2B:2C:2D:2E:2F:30:31:32:33:34:35:36:37:38:39:3A:3B:3C:3D:3E:3F\r\na=setup:active\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.2\r\na=candidate:1 1 udp 2122260223 198.51.100.2 54322 typ host\r\n")
+
+(defn- wait-transport-seq! [evs-atom want timeout-ms]
+  (let [ch (a/chan 1)
+        start (js/Date.now)]
+    (letfn [(step []
+              (let [cur @evs-atom]
+                (cond
+                  (>= (count cur) (count want)) (do (a/put! ch cur) (a/close! ch))
+                  (>= (- (js/Date.now) start) timeout-ms) (do (a/put! ch cur) (a/close! ch))
+                  :else (js/setTimeout step 20))))]
+      (step))
+    ch))
+
+(deftest direct-trust-withdraw-and-regrant-emits-transport-events-both-roles
+  (async done
+    (a/go
+      (let [relay (a/<! (start-relay-ch))
+            c (cfg/namespace-config "org.example.cljs-retrust/v1")]
+        (doseq [x-offerer? [true false]]
+          (let [sec (id/generate-secret)
+                id-x (if x-offerer? "0000000000000000000000000000001a" "0000000000000000000000000000002b")
+                id-y (if x-offerer? "0000000000000000000000000000002b" "0000000000000000000000000000001a")
+                hub (atom {})
+                mk-factory (fn [owner]
+                             (fn [{:keys [peer-id]}]
+                               (let [closed? (atom false)
+                                     cbs (atom nil)
+                                     paired (atom nil)
+                                     entry {:closed? closed? :cbs cbs :paired paired}]
+                                 (swap! hub assoc [owner peer-id] entry)
+                                 {:register! (fn [m] (reset! cbs m))
+                                  :create-offer! (fn []
+                                                   (js/setTimeout #(when-not @closed?
+                                                                     (when-let [f (:on-local-offer @cbs)] (f retrust-offer-sdp)))
+                                                                  0))
+                                  :create-answer! (fn [_]
+                                                    (when-not @closed?
+                                                      (let [other (get @hub [peer-id owner])]
+                                                        (when (and other (not @(:closed? other)))
+                                                          (reset! paired other)
+                                                          (reset! (:paired other) entry))
+                                                        (when-let [f (:on-local-answer @cbs)] (f retrust-ans-sdp))
+                                                        (js/setTimeout
+                                                         #(when-not @closed?
+                                                            (when-let [f (:on-dc-open @cbs)] (f))
+                                                            (when (and other
+                                                                       (identical? (get @hub [peer-id owner]) other)
+                                                                       (not @(:closed? other)))
+                                                              (when-let [of (:on-dc-open @(:cbs other))] (of))))
+                                                         20))))
+                                  :close! (fn []
+                                            (when-not @closed?
+                                              (reset! closed? true)
+                                              (when (identical? (get @hub [owner peer-id]) entry)
+                                                (swap! hub dissoc [owner peer-id]))
+                                              (let [other @paired]
+                                                (reset! paired nil)
+                                                (when (and other (not @(:closed? other)))
+                                                  (js/setTimeout
+                                                   #(when (and (identical? (get @hub [peer-id owner]) other)
+                                                               (not @(:closed? other)))
+                                                      (when-let [of (:on-dc-closed @(:cbs other))] (of)))
+                                                   5)))))})))
+                x-evs (atom [])
+                y-evs (atom [])
+                rx (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec :peer-id id-x
+                                            :ip-privacy :trusted-direct :has-turn? false
+                                            :rtc-factory (mk-factory id-x) :allows-direct? (fn [_ _] true)})))
+                _ (room/subscribe! rx (fn [e] (when (and (= :peer-transport-changed (:type e)) (= (:peer-id e) id-y))
+                                                (swap! x-evs conj (:transport e)))))
+                ry (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec :peer-id id-y
+                                            :ip-privacy :trusted-direct :has-turn? false
+                                            :rtc-factory (mk-factory id-y) :allows-direct? (fn [_ _] true)})))
+                _ (room/subscribe! ry (fn [e] (when (and (= :peer-transport-changed (:type e)) (= (:peer-id e) id-x))
+                                                (swap! y-evs conj (:transport e)))))]
+            (is (= [:signaling :direct-rtc] (a/<! (wait-transport-seq! x-evs [:signaling :direct-rtc] 4000))))
+            (is (= [:signaling :direct-rtc] (a/<! (wait-transport-seq! y-evs [:signaling :direct-rtc] 4000))))
+            (room/trust-direct! rx id-y false)
+            (is (= [:signaling :direct-rtc :signaling] (a/<! (wait-transport-seq! x-evs [:signaling :direct-rtc :signaling] 4000))))
+            (is (= [:signaling :direct-rtc :signaling] (a/<! (wait-transport-seq! y-evs [:signaling :direct-rtc :signaling] 4000))))
+            (a/<! (a/timeout 700))
+            (room/trust-direct! rx id-y true)
+            (is (= [:signaling :direct-rtc :signaling :direct-rtc]
+                   (a/<! (wait-transport-seq! x-evs [:signaling :direct-rtc :signaling :direct-rtc] 4000))))
+            (is (= [:signaling :direct-rtc :signaling :direct-rtc]
+                   (a/<! (wait-transport-seq! y-evs [:signaling :direct-rtc :signaling :direct-rtc] 4000))))
+            (room/leave! rx)
+            (room/leave! ry)
+            (id/close! sec)))
+        (cfg/close! c)
+        ((:close! relay))
+        (done)))))

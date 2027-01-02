@@ -1437,7 +1437,8 @@
                                                          (swap! peer-pc-gens update remote #(inc (or % 0)))
                                                          (when-let [a (get @peers remote)]
                                                            (swap! peers dissoc remote)
-                                                           (when-let [f (:close! a)] (f))))
+                                                           (when-let [f (:close! a)] (f)))
+                                                         (refresh-peer-transport! remote))
                                 :emit-peer-verified (let [rpid (:peer-id cmd)
                                                           id-fp (:identity cmd)
                                                           pks (w/room-engine-peer-public-keys engine rpid)]
