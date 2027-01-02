@@ -41,6 +41,7 @@
                                         (when-let [{:keys [room peer]} @joined]
                                           (when-let [^js target (get-in @rooms [room (.-to msg)])]
                                             (.send target (.stringify js/JSON #js {:t "signal" :from peer :payload (.-payload msg)}))))
+                                        "ping" (.send ws (.stringify js/JSON #js {:t "pong"}))
                                         "leave" (.close ws)
                                         nil)))))
                            (.on ws "close"
@@ -411,6 +412,180 @@
             (room/leave! rx)
             (room/leave! ry)
             (id/close! sec)))
+        (cfg/close! c)
+        ((:close! relay))
+        (done)))))
+
+(defn- destroy-socks! [fwd-socks]
+  (doseq [^js s @fwd-socks]
+    (try (.destroy s) (catch :default _ nil)))
+  (reset! fwd-socks #{}))
+
+(defn- start-blackhole-fwd! [target-port blackhole? fwd-socks]
+  (js/Promise.
+    (fn [resolve _]
+      (let [^js net (js/require "node:net")
+            ^js fwd (.createServer net
+                                   (fn [^js client]
+                                     (let [^js up (.connect net target-port "127.0.0.1")]
+                                       (swap! fwd-socks conj client up)
+                                       (.on client "data" (fn [d] (when-not @blackhole? (.write up d))))
+                                       (.on up "data" (fn [d] (when-not @blackhole? (.write client d))))
+                                       (.on client "error" (fn [_] nil))
+                                       (.on up "error" (fn [_] nil))
+                                       (.on client "close" (fn [] (swap! fwd-socks disj client) (.destroy up)))
+                                       (.on up "close" (fn [] (swap! fwd-socks disj up) (.destroy client))))))]
+        (.listen fwd 0 "127.0.0.1" #(resolve fwd))))))
+
+(deftest silent-relay-wake-probe-and-fifo-events-and-dskey-rotation
+  (async done
+    (a/go
+      (let [relay (a/<! (let [ch (a/chan 1)] (.then (start-relay! (constantly nil)) #(do (a/put! ch %) (a/close! ch))) ch))
+            target-port (js/Number (.-port (js/URL. (:url relay))))
+            blackhole? (atom false)
+            fwd-socks (atom #{})
+            ^js fwd (a/<! (let [ch (a/chan 1)] (.then (start-blackhole-fwd! target-port blackhole? fwd-socks) #(do (a/put! ch %) (a/close! ch))) ch))
+            fwd-url (str "ws://127.0.0.1:" (.-port (.address fwd)) "/ws")
+            c (cfg/namespace-config "org.example.cljs-v014/v1")
+            sec (id/generate-secret)
+            ra (:room (a/<! (room/join {:ws-url fwd-url :config c :secret sec :ip-privacy :ws-only
+                                        :ping-timeout-ms 500 :wake-probe-timeout-ms 250})))
+            rb (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec :ip-privacy :ws-only})))
+            reconn-ch (a/chan 16)
+            rejoin-ch (a/chan 16)
+            a-verify-ch (a/chan 16)
+            b-msg-ch (a/chan 1)]
+        (room/subscribe! ra (fn [e]
+                              (when (and (= :connection-status (:type e))
+                                         (= :reconnecting (get-in e [:status :state])))
+                                (a/put! reconn-ch true))
+                              (when (and (= :connection-status (:type e))
+                                         (= :joined (get-in e [:status :state])))
+                                (a/put! rejoin-ch true))
+                              (when (and (= :peer-verified (:type e))
+                                         (= (:peer-id e) (room/peer-id rb)))
+                                (a/put! a-verify-ch true))))
+        (room/subscribe! rb (fn [e]
+                              (when (and (= :message (:type e))
+                                         (= "wake" (get-in e [:payload "after"])))
+                                (a/put! b-msg-ch true))))
+        (a/alts! [a-verify-ch (a/timeout 4000)])
+        ;; Drain initial joined status
+        (loop [] (when (a/poll! rejoin-ch) (recur)))
+        (loop [] (when (a/poll! a-verify-ch) (recur)))
+        ;; 1a) Passive ping timeout WITHOUT wake! (ping-timeout-ms=500 => ping-interval=1000)
+        (reset! blackhole? true)
+        (let [[v _] (a/alts! [reconn-ch (a/timeout 3500)])]
+          (is (true? v) "passive ping watchdog must detect silent blackholed relay"))
+        (reset! blackhole? false)
+        (let [[v _] (a/alts! [rejoin-ch (a/timeout 4000)])]
+          (is (true? v) "must rejoin passively once blackhole lifts"))
+        (let [[v _] (a/alts! [a-verify-ch (a/timeout 4000)])]
+          (is (true? v) "must re-verify peer after passive rejoin"))
+        ;; Drain any extra status events before active wake! probe
+        (loop [] (when (a/poll! reconn-ch) (recur)))
+        (loop [] (when (a/poll! rejoin-ch) (recur)))
+        (loop [] (when (a/poll! a-verify-ch) (recur)))
+        ;; 1b) Active wake! probe detects silent blackhole quickly
+        (reset! blackhole? true)
+        (a/<! (room/wake! ra))
+        (let [[v _] (a/alts! [reconn-ch (a/timeout 2500)])]
+          (is (true? v) "wake! must detect silent blackholed relay"))
+        (reset! blackhole? false)
+        (let [[v _] (a/alts! [rejoin-ch (a/timeout 4000)])]
+          (is (true? v) "must rejoin once blackhole lifts"))
+        (let [[v _] (a/alts! [a-verify-ch (a/timeout 4000)])]
+          (is (true? v) "must re-verify peer after active wake rejoin"))
+        (room/send-msg-to! ra (room/peer-id rb) {"after" "wake"})
+        (let [[v _] (a/alts! [b-msg-ch (a/timeout 4000)])]
+          (is (true? v) "message after wake recovery must arrive"))
+        (room/leave! ra)
+        (room/leave! rb)
+        (id/close! sec)
+
+        ;; 2) Slow consumer FIFO causal ordering across disconnect + reconnect with same peer-id
+        (let [sec2 (id/generate-secret)
+              fixed-b "000000000000000000000000000000b4"
+              ra2 (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec2 :ip-privacy :ws-only})))
+              a2-pid (room/peer-id ra2)
+              rb-reconn (:room (a/<! (room/join {:ws-url fwd-url :config c :secret sec2 :peer-id fixed-b :ip-privacy :ws-only})))
+              b-verify-ch (a/chan 16)]
+          (room/subscribe! rb-reconn (fn [e]
+                                       (when (and (= :peer-verified (:type e))
+                                                  (= (:peer-id e) a2-pid))
+                                         (a/put! b-verify-ch true))))
+          (let [[v _] (a/alts! [b-verify-ch (a/timeout 4000)])]
+            (is (true? v) "rb must verify ra2 before first burst"))
+          (a/<! (a/timeout 50))
+          (room/send-msg! rb-reconn {"seq" 1})
+          (room/send-msg! rb-reconn {"seq" 2})
+          (a/<! (a/timeout 150))
+          (destroy-socks! fwd-socks)
+          (a/<! (a/timeout 100))
+          (loop [] (when (a/poll! b-verify-ch) (recur)))
+          (a/<! (room/wake! rb-reconn))
+          (let [[v _] (a/alts! [b-verify-ch (a/timeout 4000)])]
+            (is (true? v) "rb must re-verify ra2 after reconnect"))
+          (a/<! (a/timeout 50))
+          (room/send-msg! rb-reconn {"seq" 3})
+          (a/<! (a/timeout 200))
+          (let [evs (loop [acc []]
+                      (if-let [e (a/poll! (:events ra2))]
+                        (recur (cond
+                                 (and (= :peer-verified (:type e)) (= (:peer-id e) fixed-b)) (conj acc :V)
+                                 (and (= :peer-left (:type e)) (= (:peer-id e) fixed-b)) (conj acc :L)
+                                 (= :message (:type e)) (conj acc (keyword (str "M" (get-in e [:payload "seq"]))))
+                                 :else acc))
+                        acc))]
+            (is (= [:V :M1 :M2 :L :V :M3] evs)))
+          (room/leave! ra2)
+          (room/leave! rb-reconn)
+          (id/close! sec2))
+
+        ;; 3) dskey rotation over DataChannel with skey_rotate_frames = 2 delivers 8/8 binary frames
+        (let [sec3 (id/generate-secret)
+              id-a "000000000000000000000000000000a6"
+              id-b "000000000000000000000000000000b6"
+              hub (atom {})
+              mk (fn [owner]
+                   (fn [{:keys [peer-id]}]
+                     (let [cbs (atom nil)
+                           paired (atom nil)
+                           closed? (atom false)
+                           entry {:cbs cbs :paired paired :closed? closed?}]
+                       (swap! hub assoc [owner peer-id] entry)
+                       {:register! (fn [m] (reset! cbs m))
+                        :create-offer! (fn [] (js/setTimeout #(when-not @closed? (when-let [f (:on-local-offer @cbs)] (f retrust-offer-sdp))) 0))
+                        :create-answer! (fn [_]
+                                          (when-let [other (get @hub [peer-id owner])]
+                                            (reset! paired other)
+                                            (reset! (:paired other) entry))
+                                          (when-let [f (:on-local-answer @cbs)] (f retrust-ans-sdp))
+                                          (js/setTimeout #(do (when-let [f (:on-dc-open @cbs)] (f))
+                                                              (when-let [o @paired]
+                                                                (when-let [of (:on-dc-open @(:cbs o))] (of)))) 20))
+                        :send-text! (fn [t] (js/setTimeout #(when-let [o @paired] (when-let [f (:on-dc-text @(:cbs o))] (f t))) 1))
+                        :send-binary! (fn [b] (js/setTimeout #(when-let [o @paired] (when-let [f (:on-dc-binary @(:cbs o))] (f b))) 1))
+                        :close! (fn [] (reset! closed? true))})))
+              ra3 (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec3 :peer-id id-a
+                                           :ip-privacy :trusted-direct :limits {:skey_rotate_frames 2}
+                                           :rtc-factory (mk id-a) :allows-direct? (fn [_ _] true)})))
+              rb3 (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec3 :peer-id id-b
+                                           :ip-privacy :trusted-direct :limits {:skey_rotate_frames 2}
+                                           :rtc-factory (mk id-b) :allows-direct? (fn [_ _] true)})))
+              got-bins (atom [])]
+          (room/subscribe! rb3 (fn [e] (when (= :binary (:type e)) (swap! got-bins conj (first (:data e))))))
+          (a/<! (a/timeout 400))
+          (dotimes [i 8]
+            (room/send-binary-to! ra3 id-b (vec (repeat 10 i))))
+          (a/<! (a/timeout 400))
+          (is (= [0 1 2 3 4 5 6 7] @got-bins))
+          (room/leave! ra3)
+          (room/leave! rb3)
+          (id/close! sec3))
+
+        (destroy-socks! fwd-socks)
+        (.close fwd)
         (cfg/close! c)
         ((:close! relay))
         (done)))))

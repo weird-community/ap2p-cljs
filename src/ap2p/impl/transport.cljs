@@ -1195,41 +1195,53 @@
   (boolean (#{:message :binary :assembly-dropped :identity-revoked} (:type ev))))
 
 ;; Single FIFO unblocking buffer: bounds data events at max-data, preserves state events
-;; in arrival order up to max-state, and never grows unboundedly if :events is unread.
-(deftype RoomEventBuffer [^:mutable q ^:mutable data-cnt ^:mutable state-cnt ^:mutable dropped-cnt max-data max-state]
+;; in arrival order up to max-state, emits :events-dropped in causal sequence, and never
+;; grows unboundedly if :events is unread.
+(deftype RoomEventBuffer [^:mutable q ^:mutable data-cnt ^:mutable state-cnt ^:mutable dropped-cnt ^:mutable head-dropped-cnt max-data max-state]
   ap/UnblockingBuffer
   ap/Buffer
   (full? [_] false)
   (remove! [_]
     (cond
-      (pos? dropped-cnt)
-      (let [c dropped-cnt]
-        (set! dropped-cnt 0)
+      (pos? head-dropped-cnt)
+      (let [c head-dropped-cnt]
+        (set! head-dropped-cnt 0)
         {:type :events-dropped :count c})
       (seq q)
       (let [ev (peek q)]
         (set! q (pop q))
-        (if (data-event? ev)
-          (set! data-cnt (dec data-cnt))
-          (set! state-cnt (dec state-cnt)))
+        (cond
+          (data-event? ev) (set! data-cnt (dec data-cnt))
+          (= (:type ev) :events-dropped) nil
+          :else (set! state-cnt (dec state-cnt)))
         ev)
+      (pos? dropped-cnt)
+      (let [c dropped-cnt]
+        (set! dropped-cnt 0)
+        {:type :events-dropped :count c})
       :else nil))
   (add!* [this ev]
     (if (data-event? ev)
       (if (and (< data-cnt max-data) (< (count q) (+ max-data max-state)))
         (do
+          (when (pos? dropped-cnt)
+            (set! q (conj q {:type :events-dropped :count dropped-cnt}))
+            (set! dropped-cnt 0))
           (set! q (conj q ev))
           (set! data-cnt (inc data-cnt)))
         (set! dropped-cnt (inc dropped-cnt)))
       (do
+        (when (pos? dropped-cnt)
+          (set! q (conj q {:type :events-dropped :count dropped-cnt}))
+          (set! dropped-cnt 0))
         (while (and (or (>= state-cnt max-state) (>= (count q) (+ max-data max-state)))
                     (seq q))
           (let [old (peek q)]
             (set! q (pop q))
-            (if (data-event? old)
-              (set! data-cnt (dec data-cnt))
-              (set! state-cnt (dec state-cnt)))
-            (set! dropped-cnt (inc dropped-cnt))))
+            (cond
+              (data-event? old) (do (set! data-cnt (dec data-cnt)) (set! head-dropped-cnt (inc head-dropped-cnt)))
+              (= (:type old) :events-dropped) (set! head-dropped-cnt (+ head-dropped-cnt (:count old)))
+              :else (do (set! state-cnt (dec state-cnt)) (set! head-dropped-cnt (inc head-dropped-cnt))))))
         (set! q (conj q ev))
         (set! state-cnt (inc state-cnt))))
     this)
@@ -1254,8 +1266,8 @@
                   [s o]))]
           (recur (inc pos) next-seen next-out))))))
 
-(defn join-room [{:keys [ws-url endpoints config secret peer-id identity ip-privacy has-turn? limits cover-traffic host-header origin-header proxy allow-proxy-with-rtc? rtc-factory allows-direct? revocations pinned-roots auto-reconnect max-reconnect-delay-ms]
-                  :or {auto-reconnect true max-reconnect-delay-ms 30000}}]
+(defn join-room [{:keys [ws-url endpoints config secret peer-id identity ip-privacy has-turn? limits cover-traffic host-header origin-header proxy allow-proxy-with-rtc? rtc-factory allows-direct? revocations pinned-roots auto-reconnect max-reconnect-delay-ms ping-timeout-ms wake-probe-timeout-ms]
+                  :or {auto-reconnect true max-reconnect-delay-ms 30000 ping-timeout-ms 12000 wake-probe-timeout-ms 3500}}]
   (let [out (chan 1)
         privacy (or ip-privacy :trusted-direct)
         multi? (> (count endpoints) 1)
@@ -1334,7 +1346,7 @@
                 cached-rev-json (atom nil)
                 tick-ms (w/room-engine-tick-ms engine)
                 room-id (w/room-engine-id engine)
-                events (chan (RoomEventBuffer. (.-EMPTY cljs.core/PersistentQueue) 0 0 0 512 max-state-events))
+                events (chan (RoomEventBuffer. (.-EMPTY cljs.core/PersistentQueue) 0 0 0 0 512 max-state-events))
             closed? (atom false)
             ws-closed-emitted? (atom false)
             listeners (atom #{})
@@ -1353,8 +1365,13 @@
                                                (safe-put! {:type :ws-closed}))))
             auto-reconnect? (boolean auto-reconnect)
             max-delay-ms (max 250 (or max-reconnect-delay-ms 30000))
+            eff-ping-timeout-ms (max 200 (or ping-timeout-ms 12000))
+            eff-wake-probe-ms (max 100 (or wake-probe-timeout-ms 3500))
             open-sockets (atom {})
             socket-opened-at (atom {})
+            ping-deadlines (atom {})
+            wake-probe-active (atom #{})
+            probe-timers (atom {})
             connecting-eps (atom #{})
             connect-gens (atom {})
             next-connect-gen (atom 1)
@@ -1482,12 +1499,50 @@
                                (when (and (or (= ty "dc_open") (= ty "dc_closed")) (string? tpid))
                                  (refresh-peer-transport! tpid)))))
             _ (reset! feed! handle-feed!)
+            clear-ping-state! (fn [idx]
+                                (swap! ping-deadlines dissoc idx)
+                                (swap! wake-probe-active disj idx)
+                                (when-let [tm (get @probe-timers idx)]
+                                  (js/clearTimeout tm)
+                                  (swap! probe-timers dissoc idx)))
+            on-ep-close-ref (atom nil)
+            arm-ping-deadline! (fn [idx sock-obj wake-probe?]
+                                 (let [now (js/Date.now)
+                                       timeout-ms (if wake-probe? eff-wake-probe-ms eff-ping-timeout-ms)
+                                       new-deadline (+ now timeout-ms)
+                                       _ (when wake-probe? (swap! wake-probe-active conj idx))
+                                       existing (get @ping-deadlines idx)]
+                                   (when (or (nil? existing) (< new-deadline existing))
+                                     (swap! ping-deadlines assoc idx new-deadline)
+                                     (when-let [old-tm (get @probe-timers idx)]
+                                       (js/clearTimeout old-tm))
+                                     (let [tm (js/setTimeout
+                                               (fn []
+                                                 (swap! probe-timers dissoc idx)
+                                                 (when (and (not @closed?)
+                                                            (= (get @open-sockets idx) sock-obj)
+                                                            (contains? @ping-deadlines idx))
+                                                   (let [was-wake? (contains? @wake-probe-active idx)]
+                                                     (clear-ping-state! idx)
+                                                     (when-let [f @on-ep-close-ref]
+                                                       (f idx sock-obj true was-wake?)))))
+                                               timeout-ms)]
+                                       (when (and tm (.-unref tm)) (.unref tm))
+                                       (swap! probe-timers assoc idx tm)))))
             on-msg (fn [idx sock-obj raw-text]
                      (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
                        (try
                          (when-let [msg (w/parse-json-raw raw-text)]
                            (when (map? msg)
-                             (case (get msg "t")
+                             (let [kind (or (get msg "t") (get msg "type"))
+                                   rate-limited-err? (and (= kind "error")
+                                                          (#{"rate-limited" "app-rate-limited"} (get msg "code")))]
+                               (when (or (not (contains? @wake-probe-active idx))
+                                         (= kind "pong")
+                                         rate-limited-err?)
+                                 (clear-ping-state! idx))
+                               (case kind
+                               "pong" (swap! reconnect-attempts assoc idx 0)
                                "error" (let [code (or (get msg "code") "unknown")
                                              emsg (get msg "message")]
                                          (if (contains? fatal-relay-error-codes code)
@@ -1524,7 +1579,7 @@
                                           (when (and (string? from) has-pl?)
                                             (let [pl-str (if (string? pl) pl (.stringify js/JSON (clj->js pl)))]
                                               (handle-feed! {"type" "ws_signal" "from" from "payload" pl-str}))))
-                               nil)))
+                               nil))))
                          (catch :default _ nil))))
             schedule-reconnect-fn (atom nil)
             alloc-connect-gen! (fn [idx]
@@ -1551,6 +1606,7 @@
                                                        ^js ws (WS. ep-url opts)
                                                        sock-obj {:send! (fn [d] (.send ws d))
                                                                  :close! (fn [] (.close ws))
+                                                                 :terminate! (fn [] (try (.terminate ws) (catch :default _ (try (.close ws) (catch :default _ nil)))))
                                                                  :on-close-fn (atom nil)}
                                                        opened? (atom false)
                                                        failed? (atom false)
@@ -1600,6 +1656,7 @@
                               (let [^js ws (js/WebSocket. (:ws-url ep))
                                     sock-obj {:send! (fn [d] (.send ws d))
                                               :close! (fn [] (.close ws))
+                                              :terminate! (fn [] (try (.close ws) (catch :default _ nil)))
                                               :on-close-fn (atom nil)}
                                     opened? (atom false)
                                     failed? (atom false)
@@ -1627,17 +1684,39 @@
                                                           (on-open-cb idx gen sock-obj))))))
                               (catch :default e
                                 (on-fail-cb idx gen (or (.-message e) (str e))))))))
-            on-ep-close (fn [idx sock-obj]
-                          (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
-                            (swap! open-sockets dissoc idx)
-                            (swap! socket-opened-at dissoc idx)
-                            (when (contains? @endpoint-rosters idx)
-                              (swap! endpoint-rosters dissoc idx)
-                              (handle-feed! {"type" "roster_update" "peers" (union-endpoint-rosters @endpoint-rosters pid)}))
-                            (if (and auto-reconnect? (not (contains? @fatal-eps idx)))
-                              (when-let [sr @schedule-reconnect-fn] (sr idx))
-                              (when (and (empty? @open-sockets) (zero? @pending-initial) (empty? @reconnect-timers) (empty? @connecting-eps))
-                                (emit-ws-closed-once! (if (empty? @fatal-eps) "ws_closed" "relay_rejected"))))))
+            attempt-reconnect-ref (atom nil)
+            on-ep-close (fn
+                          ([idx sock-obj] (when-let [f @on-ep-close-ref] (f idx sock-obj false false)))
+                          ([idx sock-obj abort? immediate-reconnect?]
+                           (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
+                             (clear-ping-state! idx)
+                             (swap! open-sockets dissoc idx)
+                             (swap! socket-opened-at dissoc idx)
+                             (when abort?
+                               (try ((:terminate! sock-obj)) (catch :default _ nil)))
+                             (when (contains? @endpoint-rosters idx)
+                               (swap! endpoint-rosters dissoc idx)
+                               (handle-feed! {"type" "roster_update" "peers" (union-endpoint-rosters @endpoint-rosters pid)}))
+                             (cond
+                               (and immediate-reconnect? (not (contains? @fatal-eps idx)) (< idx (count resolved-eps)))
+                               (do
+                                 (when-let [tm (get @reconnect-timers idx)]
+                                   (js/clearTimeout tm)
+                                   (swap! reconnect-timers dissoc idx))
+                                 (let [ab (get @connecting-aborts idx)]
+                                   (swap! connecting-aborts dissoc idx)
+                                   (alloc-connect-gen! idx)
+                                   (swap! connecting-eps disj idx)
+                                   (when ab (try (ab) (catch :default _ nil))))
+                                 (swap! reconnect-attempts assoc idx 0)
+                                 (when (empty? @open-sockets)
+                                   (safe-put! {:type :connection-status :status {:state :reconnecting :attempt 1}}))
+                                 (when-let [ar @attempt-reconnect-ref] (ar idx)))
+                               (and auto-reconnect? (not (contains? @fatal-eps idx)))
+                               (when-let [sr @schedule-reconnect-fn] (sr idx))
+                               (and (empty? @open-sockets) (zero? @pending-initial) (empty? @reconnect-timers) (empty? @connecting-eps))
+                               (emit-ws-closed-once! (if (empty? @fatal-eps) "ws_closed" "relay_rejected"))))))
+            _ (reset! on-ep-close-ref on-ep-close)
             attempt-reconnect! (fn [idx]
                                  (let [ep (nth resolved-eps idx nil)]
                                    (when (and ep (not @closed?) (not (contains? @fatal-eps idx))
@@ -1663,10 +1742,15 @@
                                                     (fn [i g _err]
                                                       (when (= (get @connect-gens i) g)
                                                         (swap! connecting-eps disj i)
-                                                        (when (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps i)) (not (contains? @open-sockets i)))
-                                                          (when-let [sr @schedule-reconnect-fn] (sr i))))
+                                                        (cond
+                                                          (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps i)) (not (contains? @open-sockets i)))
+                                                          (when-let [sr @schedule-reconnect-fn] (sr i))
+                                                          (and (not @closed?) (empty? @open-sockets) (zero? @pending-initial)
+                                                               (empty? @reconnect-timers) (empty? @connecting-eps))
+                                                          (emit-ws-closed-once! (if (empty? @fatal-eps) "ws_closed" "relay_rejected"))))
                                                       (put! done-ch :err) (close! done-ch)))
                                        done-ch))))
+            _ (reset! attempt-reconnect-ref attempt-reconnect!)
             _ (reset! schedule-reconnect-fn
                       (fn [idx]
                         (when (and (not @closed?) auto-reconnect? (not (contains? @fatal-eps idx))
@@ -1752,7 +1836,8 @@
                                            (when (>= (- now opened) 10000)
                                              (swap! reconnect-attempts assoc idx 0)))
                                          (try ((:send! s) pf)
-                                              (catch :default _ (on-ep-close idx s)))))
+                                              (arm-ping-deadline! idx s true)
+                                              (catch :default _ (on-ep-close idx s true true)))))
                                      (doseq [idx (range (count resolved-eps))]
                                        (when-not (contains? @open-sockets idx)
                                          (when-let [tm (get @reconnect-timers idx)]
@@ -1819,6 +1904,10 @@
                                   (when-let [t @ping-timer] (js/clearInterval t))
                                   (doseq [[_ t] @reconnect-timers] (js/clearTimeout t))
                                   (reset! reconnect-timers {})
+                                  (doseq [[_ t] @probe-timers] (js/clearTimeout t))
+                                  (reset! probe-timers {})
+                                  (reset! ping-deadlines {})
+                                  (reset! wake-probe-active #{})
                                   (doseq [[_ ab] @connecting-aborts] (try (ab) (catch :default _ nil)))
                                   (reset! connecting-aborts {})
                                   (reset! connecting-eps #{})
@@ -1860,8 +1949,9 @@
                                                                 (when (>= (- now opened) 10000)
                                                                   (swap! reconnect-attempts assoc idx 0)))
                                                               (try ((:send! s) pf)
-                                                                   (catch :default _ (on-ep-close idx s))))))
-                                                       20000)]
+                                                                   (arm-ping-deadline! idx s false)
+                                                                   (catch :default _ (on-ep-close idx s true false))))))
+                                                       (min 20000 (* 2 eff-ping-timeout-ms)))]
                                 (when (and tt (.-unref tt)) (.unref tt))
                                 (when (and pt (.-unref pt)) (.unref pt))
                                 (reset! tick-timer tt)

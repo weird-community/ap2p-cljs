@@ -121,7 +121,7 @@
          :send-binary! (fn [bs] (write-frame 1 (js/Buffer.from (js/Uint8Array.from (clj->js bs)))))
          :close! (fn []
                    (reset! closed? true)
-                   (when-let [^js s @sock-ref] (.destroy s))
+                   (when-let [^js s @sock-ref] (.end s))
                    (when-let [^js sr @srv-ref] (.close sr)))}))))
 
 (defn main [& _]
@@ -229,6 +229,13 @@
                                              :safety_number safety
                                              :dc_text_frames (:text-frames @stats)
                                              :dc_binary_frames (:binary-frames @stats)})
+                      (let [wait-ch (a/timeout 500)]
+                        (loop []
+                          (let [[wev wport] (a/alts! [ev-ch wait-ch])]
+                            (when (and (not= wport wait-ch)
+                                       (some? wev)
+                                       (not (#{:peer-left :ws-closed} (:type wev))))
+                              (recur)))))
                       (room/leave! r)
                       (.exit js/process 0))
                     (let [[ev port] (a/alts! [ev-ch timeout-ch])]
