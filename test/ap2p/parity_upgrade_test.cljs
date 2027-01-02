@@ -589,3 +589,287 @@
         (cfg/close! c)
         ((:close! relay))
         (done)))))
+
+(defn- start-zombie-throttle-fwd! [target-port blackhole-first? throttle-bps fwd-socks]
+  (js/Promise.
+    (fn [resolve _]
+      (let [^js net (js/require "node:net")
+            conn-id (atom 0)
+            ^js fwd (.createServer
+                      net
+                      (fn [^js client]
+                        (let [cid (swap! conn-id inc)
+                              ^js up (.connect net target-port "127.0.0.1")
+                              q (atom [])
+                              draining? (atom false)
+                              drain-ref (atom nil)
+                              drain! (fn []
+                                       (when (and (not @draining?) (seq @q))
+                                         (reset! draining? true)
+                                         (let [^js chunk (first @q)
+                                               bps @throttle-bps]
+                                           (swap! q subvec 1)
+                                           (cond
+                                             (and (= cid 1) @blackhole-first?)
+                                             (do (reset! draining? false) (js/setImmediate @drain-ref))
+                                             (<= bps 0)
+                                             (do (try (.write up chunk) (catch :default _ nil))
+                                                 (reset! draining? false)
+                                                 (js/setImmediate @drain-ref))
+                                             :else
+                                             (let [step (.subarray chunk 0 2048)
+                                                   rest-buf (.subarray chunk 2048)]
+                                               (when (> (.-length rest-buf) 0)
+                                                 (swap! q #(into [rest-buf] %)))
+                                               (try (.write up step) (catch :default _ nil))
+                                               (let [delay-ms (max 1 (js/Math.round (/ (* (.-length step) 1000) bps)))]
+                                                 (js/setTimeout (fn [] (reset! draining? false) (@drain-ref)) delay-ms)))))))]
+                          (reset! drain-ref drain!)
+                          (swap! fwd-socks conj client up)
+                          (.on client "data" (fn [d]
+                                               (when-not (and (= cid 1) @blackhole-first?)
+                                                 (swap! q conj d)
+                                                 (drain!))))
+                          (.on up "data" (fn [d]
+                                           (when-not (and (= cid 1) @blackhole-first?)
+                                             (try (.write client d) (catch :default _ nil)))))
+                          (.on client "error" (fn [_] nil))
+                          (.on up "error" (fn [_] nil))
+                          (.on client "close" (fn [] (swap! fwd-socks disj client) (.destroy up)))
+                          (.on up "close" (fn [] (swap! fwd-socks disj up) (.destroy client))))))]
+        (.listen fwd 0 "127.0.0.1" #(resolve fwd))))))
+
+(deftest zombie-relay-reconnect-and-slow-active-wake
+  (async done
+    (a/go
+      (let [relay (a/<! (start-relay-ch))
+            target-port (js/Number (.-port (js/URL. (:url relay))))
+            c (cfg/namespace-config "org.example.cljs-v015/v1")
+            z-bh (atom false) z-bps (atom 0) z-socks (atom #{})
+            ^js z-fwd (a/<! (let [ch (a/chan 1)] (.then (start-zombie-throttle-fwd! target-port z-bh z-bps z-socks) #(do (a/put! ch %) (a/close! ch))) ch))
+            z-url (str "ws://127.0.0.1:" (.-port (.address z-fwd)) "/ws")
+            s-bh (atom false) s-bps (atom 0) s-socks (atom #{})
+            ^js s-fwd (a/<! (let [ch (a/chan 1)] (.then (start-zombie-throttle-fwd! target-port s-bh s-bps s-socks) #(do (a/put! ch %) (a/close! ch))) ch))
+            s-url (str "ws://127.0.0.1:" (.-port (.address s-fwd)) "/ws")]
+        ;; A) Zombie-relay silent loss: conn #1 blackholed WITHOUT closing either TCP half.
+        (let [sec (id/generate-secret)
+              fixed-a "000000000000000000000000000000aa"
+              id-a (id/from-key-seeds (vec (repeat 32 0x31)) (vec (repeat 32 0x32)))
+              id-b (id/from-key-seeds (vec (repeat 32 0x41)) (vec (repeat 32 0x42)))
+              ra (:room (a/<! (room/join {:ws-url z-url :config c :secret sec :peer-id fixed-a
+                                          :identity id-a :ip-privacy :ws-only
+                                          :ping-timeout-ms 10000 :wake-probe-timeout-ms 400})))
+              rb (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec
+                                          :identity id-b :ip-privacy :ws-only})))
+              b-pid (room/peer-id rb)
+              av (a/chan 8) bv (a/chan 8) bl (a/chan 8) mab (a/chan 4) mba (a/chan 4)]
+          (room/subscribe! ra (fn [e]
+                                (when (and (= :peer-verified (:type e)) (= (:peer-id e) b-pid)) (a/put! av true))
+                                (when (and (= :message (:type e)) (= "b->a" (get-in e [:payload "dir"]))) (a/put! mba true))))
+          (room/subscribe! rb (fn [e]
+                                (when (and (= :peer-verified (:type e)) (= (:peer-id e) fixed-a)) (a/put! bv true))
+                                (when (and (= :peer-left (:type e)) (= (:peer-id e) fixed-a)) (a/put! bl true))
+                                (when (and (= :message (:type e)) (= "a->b" (get-in e [:payload "dir"]))) (a/put! mab true))))
+          (is (true? (first (a/alts! [av (a/timeout 4000)]))))
+          (is (true? (first (a/alts! [bv (a/timeout 4000)]))))
+          (loop [] (when (a/poll! av) (recur)))
+          (loop [] (when (a/poll! bv) (recur)))
+          (reset! z-bh true)
+          (a/<! (room/wake! ra))
+          (is (true? (first (a/alts! [bl (a/timeout 5000)]))) "B must emit peer-left on silent reconnect")
+          (is (true? (first (a/alts! [bv (a/timeout 5000)]))) "B must re-verify A under same peer-id")
+          (is (true? (first (a/alts! [av (a/timeout 5000)]))) "A must re-verify B")
+          (room/send-msg-to! ra b-pid {"dir" "a->b"})
+          (room/send-msg-to! rb fixed-a {"dir" "b->a"})
+          (is (true? (first (a/alts! [mab (a/timeout 4000)]))))
+          (is (true? (first (a/alts! [mba (a/timeout 4000)]))))
+          (room/leave! ra) (room/leave! rb) (id/close! sec))
+        ;; B) Slow active link (~125 KB/s): queueing 20 x 30 KB binary frames + wake! must NOT drop.
+        (let [sec (id/generate-secret)
+              ra (:room (a/<! (room/join {:ws-url s-url :config c :secret sec :ip-privacy :ws-only
+                                          :ping-timeout-ms 10000 :wake-probe-timeout-ms 1200})))
+              rb (:room (a/<! (room/join {:ws-url (:url relay) :config c :secret sec :ip-privacy :ws-only})))
+              a-pid (room/peer-id ra) b-pid (room/peer-id rb)
+              av (a/chan 8) bv (a/chan 8)
+              dropped? (atom false)
+              seen (atom #{})]
+          (room/subscribe! ra (fn [e]
+                                (when (and (= :peer-verified (:type e)) (= (:peer-id e) b-pid)) (a/put! av true))
+                                (when (and (= :connection-status (:type e)) (= :reconnecting (get-in e [:status :state])))
+                                  (reset! dropped? true))))
+          (room/subscribe! rb (fn [e]
+                                (when (and (= :peer-verified (:type e)) (= (:peer-id e) a-pid)) (a/put! bv true))
+                                (when (and (= :binary (:type e)) (= 30000 (count (:data e))))
+                                  (swap! seen conj (first (:data e))))))
+          (is (true? (first (a/alts! [av (a/timeout 4000)]))))
+          (is (true? (first (a/alts! [bv (a/timeout 4000)]))))
+          (reset! s-bps 125000)
+          (dotimes [i 20]
+            (room/send-binary-to! ra b-pid (vec (repeat 30000 i))))
+          (a/<! (a/timeout 350))
+          (a/<! (room/wake! ra))
+          (let [dl (+ (js/Date.now) 20000)]
+            (loop []
+              (when (and (< (count @seen) 20) (< (js/Date.now) dl))
+                (a/<! (a/timeout 50))
+                (recur))))
+          (is (false? @dropped?) "wake! must NOT drop an active slow socket")
+          (is (= 20 (count @seen)) "all 20/20 30KB binary messages must arrive")
+          (room/leave! ra) (room/leave! rb) (id/close! sec))
+        (destroy-socks! z-socks) (.close z-fwd)
+        (destroy-socks! s-socks) (.close s-fwd)
+        (cfg/close! c) ((:close! relay))
+        (done)))))
+
+(deftest close-shut-window-and-rate-limit-ping-drop-recovery
+  (async done
+    (let [WS (js/require "ws")
+          ^js wss (new (.-WebSocketServer WS) #js {:host "127.0.0.1" :port 0})
+          rooms (atom {})
+          hold-pong (atom false)
+          rl-drops (atom 0)
+          rl-once (atom false)
+          target-pid (atom "")
+          closed-pids (atom #{})]
+      (.on wss "connection"
+           (fn [^js ws]
+             (let [joined (atom nil)]
+               (.on ws "message"
+                    (fn [data]
+                      (let [^js msg (try (.parse js/JSON (.toString data "utf8")) (catch :default _ nil))]
+                        (when msg
+                          (case (.-t msg)
+                            "join"
+                            (let [rm (.-room msg)
+                                  pr (.-peer msg)
+                                  existing (vec (keys (get @rooms rm {})))]
+                              (doseq [[_ ^js pws] (get @rooms rm {})]
+                                (try (.send pws (.stringify js/JSON #js {:t "peer-joined" :peer pr})) (catch :default _ nil)))
+                              (swap! rooms assoc-in [rm pr] ws)
+                              (reset! joined {:room rm :peer pr})
+                              (.send ws (.stringify js/JSON #js {:t "peers" :peers (clj->js existing)})))
+                            "signal"
+                            (when-let [{:keys [room peer]} @joined]
+                              (cond
+                                (and @rl-once (= peer @target-pid))
+                                (do (reset! rl-once false)
+                                    (reset! rl-drops 3)
+                                    (.send ws (.stringify js/JSON #js {:t "error" :code "rate-limited"})))
+                                (and (pos? @rl-drops) (= peer @target-pid))
+                                nil
+                                :else
+                                (when-let [^js tgt (get-in @rooms [room (.-to msg)])]
+                                  (.send tgt (.stringify js/JSON #js {:t "signal" :from peer :payload (.-payload msg)})))))
+                            "ping"
+                            (cond
+                              @hold-pong nil
+                              (and (pos? @rl-drops) (= (:peer @joined) @target-pid))
+                              (swap! rl-drops dec)
+                              :else
+                              (.send ws (.stringify js/JSON #js {:t "pong"})))
+                            "leave" (.close ws)
+                            nil)))))
+               (.on ws "close"
+                    (fn []
+                      (when-let [{:keys [room peer]} @joined]
+                        (swap! closed-pids conj peer)
+                        (swap! rooms update room dissoc peer)
+                        (doseq [[_ ^js pws] (get @rooms room {})]
+                          (try (.send pws (.stringify js/JSON #js {:t "peer-left" :peer peer})) (catch :default _ nil)))))))))
+      (a/go
+        (let [ready (a/promise-chan)]
+          (.once wss "listening" #(a/put! ready true))
+          (a/<! ready))
+        (let [url (str "ws://127.0.0.1:" (.-port (.address wss)) "/ws")
+              c (cfg/namespace-config "ap2p-rl-close-cljs/v1")]
+          ;; 1) close! immediately after queueing >100 KiB while ACK window is shut.
+          (let [sec (id/generate-secret)
+                ra (:room (a/<! (room/join {:ws-url url :config c :secret sec :ip-privacy :ws-only})))
+                rb (:room (a/<! (room/join {:ws-url url :config c :secret sec :ip-privacy :ws-only})))
+                a-pid (room/peer-id ra) b-pid (room/peer-id rb)
+                av (a/chan 8) bv (a/chan 8)]
+            (room/subscribe! ra #(when (and (= :peer-verified (:type %)) (= (:peer-id %) b-pid)) (a/put! av true)))
+            (room/subscribe! rb #(when (and (= :peer-verified (:type %)) (= (:peer-id %) a-pid)) (a/put! bv true)))
+            (is (true? (first (a/alts! [av (a/timeout 4000)]))))
+            (is (true? (first (a/alts! [bv (a/timeout 4000)]))))
+            (reset! hold-pong true)
+            (dotimes [i 6] (room/send-binary-to! ra b-pid (vec (repeat 30000 i))))
+            (room/leave! ra)
+            (let [dl (+ (js/Date.now) 2000)]
+              (loop []
+                (when (and (not (contains? @closed-pids a-pid)) (< (js/Date.now) dl))
+                  (a/<! (a/timeout 20))
+                  (recur))))
+            (is (contains? @closed-pids a-pid) "leave! must close socket promptly even with shut ACK window")
+            (room/leave! rb) (id/close! sec))
+          ;; 2) rate-limited + silent ping drops must not stall throughput or break wake!.
+          (reset! hold-pong false)
+          (let [sec (id/generate-secret)
+                ra (:room (a/<! (room/join {:ws-url url :config c :secret sec :ip-privacy :ws-only
+                                            :ping-timeout-ms 10000 :wake-probe-timeout-ms 1500})))
+                rb (:room (a/<! (room/join {:ws-url url :config c :secret sec :ip-privacy :ws-only})))
+                a-pid (room/peer-id ra) b-pid (room/peer-id rb)
+                av (a/chan 8) bv (a/chan 8)
+                dropped? (atom false)
+                got (atom #{})]
+            (reset! target-pid a-pid)
+            (room/subscribe! ra (fn [e]
+                                  (when (and (= :peer-verified (:type e)) (= (:peer-id e) b-pid)) (a/put! av true))
+                                  (when (and (= :connection-status (:type e)) (= :reconnecting (get-in e [:status :state])))
+                                    (reset! dropped? true))))
+            (room/subscribe! rb (fn [e]
+                                  (when (and (= :peer-verified (:type e)) (= (:peer-id e) a-pid)) (a/put! bv true))
+                                  (when (and (= :binary (:type e)) (= 20000 (count (:data e))))
+                                    (swap! got conj (first (:data e))))))
+            (is (true? (first (a/alts! [av (a/timeout 4000)]))))
+            (is (true? (first (a/alts! [bv (a/timeout 4000)]))))
+            (let [primed (a/chan 1)]
+              (room/subscribe! rb #(when (and (= :binary (:type %)) (= 1 (count (:data %)))) (a/put! primed true)))
+              (room/send-binary-to! ra b-pid [99])
+              (is (true? (first (a/alts! [primed (a/timeout 3000)])))))
+            (reset! rl-once true)
+            (dotimes [i 5] (room/send-binary-to! ra b-pid (vec (repeat 20000 i))))
+            (a/<! (a/timeout 400))
+            (reset! rl-drops 0)
+            (a/<! (room/wake! ra))
+            (dotimes [i 7] (room/send-binary-to! ra b-pid (vec (repeat 20000 (+ i 5)))))
+            (let [dl (+ (js/Date.now) 5000)]
+              (loop []
+                (when (and (< (count @got) 7) (< (js/Date.now) dl))
+                  (a/<! (a/timeout 50))
+                  (recur))))
+            (is (false? @dropped?) "wake! must NOT tear down socket after rate-limited ping drops")
+            (is (>= (count @got) 7) "expected post-recovery throughput")
+            (room/leave! ra) (room/leave! rb) (id/close! sec))
+          ;; 3) Relay-initiated close while rl-waiting is active must dispose timers/queues cleanly.
+          (let [sec (id/generate-secret)
+                ra (:room (a/<! (room/join {:ws-url url :config c :secret sec :ip-privacy :ws-only :auto-reconnect false})))
+                rb (:room (a/<! (room/join {:ws-url url :config c :secret sec :ip-privacy :ws-only :auto-reconnect false})))
+                a-pid (room/peer-id ra) b-pid (room/peer-id rb)
+                av (a/chan 8) bv (a/chan 8)
+                rl-ev (a/chan 4)
+                closed-ev (a/chan 4)]
+            (reset! target-pid a-pid)
+            (room/subscribe! ra (fn [e]
+                                  (when (and (= :peer-verified (:type e)) (= (:peer-id e) b-pid)) (a/put! av true))
+                                  (when (and (= :relay-error (:type e)) (= "rate-limited" (:code e))) (a/put! rl-ev true))
+                                  (when (= :ws-closed (:type e)) (a/put! closed-ev true))))
+            (room/subscribe! rb #(when (and (= :peer-verified (:type %)) (= (:peer-id %) a-pid)) (a/put! bv true)))
+            (is (true? (first (a/alts! [av (a/timeout 4000)]))))
+            (is (true? (first (a/alts! [bv (a/timeout 4000)]))))
+            (reset! rl-once true)
+            (room/send-binary-to! ra b-pid (vec (repeat 20000 1)))
+            (is (true? (first (a/alts! [rl-ev (a/timeout 3000)]))))
+            (doseq [^js cl (array-seq (js/Array.from (.-clients wss)))]
+              (try (.close cl) (catch :default _ nil)))
+            (is (true? (first (a/alts! [closed-ev (a/timeout 4000)]))))
+            (a/<! (a/timeout 700))
+            (is (contains? @closed-pids a-pid) "relay-closed rl-waiting socket must close cleanly")
+            (room/leave! ra) (room/leave! rb) (id/close! sec))
+          (cfg/close! c))
+        (doseq [^js cl (array-seq (js/Array.from (.-clients wss)))]
+          (try (.terminate cl) (catch :default _ nil)))
+        (let [closed (a/promise-chan)]
+          (.close wss #(a/put! closed true))
+          (a/<! closed))
+        (done)))))

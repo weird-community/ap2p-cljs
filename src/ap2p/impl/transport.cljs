@@ -1266,6 +1266,283 @@
                   [s o]))]
           (recur (inc pos) next-seen next-out))))))
 
+(defn- make-paced-sock [raw-send! buf-amt-fn raw-close! raw-terminate!]
+  (let [utf8-enc (js/TextEncoder.)
+        byte-len (fn [^string s]
+                   (let [n (.-length s)]
+                     (loop [i 0]
+                       (if (< i n)
+                         (if (>= (.charCodeAt s i) 128)
+                           (.-byteLength (.encode utf8-enc s))
+                           (recur (inc i)))
+                         n))))
+        pace-stride 32768
+        window-max 65536
+        max-queued-bytes (* 8 1024 1024)
+        closed-p (atom false)
+        pending-close (atom false)
+        pong-supported (atom false)
+        pong-grace-checked (atom false)
+        wake-ping-written (atom false)
+        rl-waiting (atom false)
+        rl-probe-sent (atom false)
+        rl-tm (atom nil)
+        grace-tm (atom nil)
+        drain-tm (atom nil)
+        total-enq (atom 0)
+        total-written (atom 0)
+        acked-bytes (atom 0)
+        last-ping-target (atom 0)
+        queued-data (atom 0)
+        pending-pings #js []
+        prio-q #js []
+        data-q #js []
+        data-head (atom 0)
+        push-ping! (fn [target wake?]
+                     (when (>= (.-length pending-pings) 128) (.shift pending-pings))
+                     (.push pending-pings #js {:t target :w (boolean wake?)})
+                     (reset! last-ping-target target))
+        stop-rl-tm! (fn []
+                      (when-let [t @rl-tm] (js/clearTimeout t) (reset! rl-tm nil)))
+        stop-tms! (fn []
+                    (when-let [t @drain-tm] (js/clearTimeout t) (reset! drain-tm nil))
+                    (when-let [t @grace-tm] (js/clearTimeout t) (reset! grace-tm nil))
+                    (stop-rl-tm!))
+        sched-rl-ref (atom nil)
+        sched-rl! (fn [delay-ms]
+                    (when (and (not @closed-p) @rl-waiting (nil? @rl-tm))
+                      (let [t (js/setTimeout (fn []
+                                               (reset! rl-tm nil)
+                                               (when (and (not @closed-p) @rl-waiting)
+                                                 (reset! rl-probe-sent true)
+                                                 (try (raw-send! "{\"t\":\"ping\"}")
+                                                      (catch :default _
+                                                        (reset! closed-p true)
+                                                        (stop-tms!)))
+                                                 (when (and (not @closed-p) @rl-waiting)
+                                                   (when-let [f @sched-rl-ref] (f 500)))))
+                                             delay-ms)]
+                        (when (and t (.-unref t)) (.unref t))
+                        (reset! rl-tm t))))
+        window-open? (fn []
+                       (and (not @rl-waiting)
+                            (< (buf-amt-fn) window-max)
+                            (or (not @pong-supported)
+                                (< (- @total-written @acked-bytes) window-max))))
+        drained-data (fn [] (max 0 (- @total-enq (+ @queued-data (buf-amt-fn)))))
+        flush-ref (atom nil)
+        sched-drain! (fn []
+                       (when (and (not @closed-p) (nil? @drain-tm))
+                         (let [t (js/setTimeout (fn []
+                                                  (reset! drain-tm nil)
+                                                  (when-let [f @flush-ref] (f)))
+                                                10)]
+                           (when (and t (.-unref t)) (.unref t))
+                           (reset! drain-tm t))))
+        flush! (fn []
+                 (when-not @closed-p
+                   (loop []
+                     (when (> (.-length prio-q) 0)
+                       (let [^js p (.shift prio-q)]
+                         (when (.-p p)
+                           (if @rl-waiting
+                             (do (reset! rl-probe-sent true)
+                                 (when (.-w p) (reset! wake-ping-written true)))
+                             (do (push-ping! @total-written (.-w p))
+                                 (when (.-w p) (reset! wake-ping-written true)))))
+                         (try (raw-send! (.-s p))
+                              (catch :default _
+                                (reset! closed-p true)
+                                (stop-tms!)))
+                         (when-not @closed-p (recur)))))
+                   (when (and (not @closed-p) (not @rl-waiting))
+                     (loop []
+                       (when (and (not @rl-waiting) (< @data-head (.-length data-q)))
+                         (cond
+                           (and (not @pong-supported)
+                                (not @pong-grace-checked)
+                                (>= (- @total-written @acked-bytes) window-max))
+                           (when (nil? @grace-tm)
+                             (let [t (js/setTimeout (fn []
+                                                      (reset! grace-tm nil)
+                                                      (reset! pong-grace-checked true)
+                                                      (when-let [f @flush-ref] (f)))
+                                                    40)]
+                               (when (and t (.-unref t)) (.unref t))
+                               (reset! grace-tm t)))
+
+                           (not (window-open?))
+                           (when (>= (buf-amt-fn) window-max) (sched-drain!))
+
+                           :else
+                           (let [^js item (aget data-q @data-head)]
+                             (swap! data-head inc)
+                             (swap! queued-data #(max 0 (- % (.-b item))))
+                             (try (raw-send! (.-s item))
+                                  (swap! total-written + (.-b item))
+                                  (when (and (or @pong-supported (not @pong-grace-checked))
+                                             (>= (- @total-written @last-ping-target) pace-stride))
+                                    (push-ping! @total-written false)
+                                    (raw-send! "{\"t\":\"ping\"}"))
+                                  (catch :default _
+                                    (reset! closed-p true)
+                                    (stop-tms!)))
+                             (when-not @closed-p (recur)))))))
+                   (when (and (not @closed-p) (>= @data-head (.-length data-q)))
+                     (set! (.-length data-q) 0)
+                     (reset! data-head 0)
+                     (when (and @pending-close (= (.-length prio-q) 0))
+                       (reset! closed-p true)
+                       (stop-tms!)
+                       (raw-close!)))))]
+    (reset! sched-rl-ref sched-rl!)
+    (reset! flush-ref flush!)
+    {:send! (fn [d]
+              (when (and (not @closed-p) (not @pending-close))
+                (let [b (byte-len d)]
+                  (if (> (+ @queued-data b) max-queued-bytes)
+                    (do
+                      (reset! closed-p true)
+                      (reset! pending-close false)
+                      (set! (.-length prio-q) 0)
+                      (set! (.-length data-q) 0)
+                      (set! (.-length pending-pings) 0)
+                      (reset! data-head 0)
+                      (reset! queued-data 0)
+                      (reset! rl-waiting false)
+                      (reset! rl-probe-sent false)
+                      (stop-tms!)
+                      (raw-terminate!))
+                    (let [need-grace? (and (not @pong-supported)
+                                           (not @pong-grace-checked)
+                                           (>= (- @total-written @acked-bytes) window-max))]
+                      (swap! total-enq + b)
+                      (if (and (>= @data-head (.-length data-q))
+                               (= (.-length prio-q) 0)
+                               (not need-grace?)
+                               (window-open?))
+                        (do
+                          (raw-send! d)
+                          (swap! total-written + b)
+                          (when (and (or @pong-supported (not @pong-grace-checked))
+                                     (>= (- @total-written @last-ping-target) pace-stride))
+                            (push-ping! @total-written false)
+                            (raw-send! "{\"t\":\"ping\"}")))
+                        (do
+                          (.push data-q #js {:s d :b b})
+                          (swap! queued-data + b)
+                          (flush!))))))))
+     :send-priority! (fn
+                       ([d]
+                        (when (and (not @closed-p) (not @pending-close) (< (.-length prio-q) 64))
+                          (let [is-ping? (= d "{\"t\":\"ping\"}")]
+                            (if (= (.-length prio-q) 0)
+                              (do (when is-ping?
+                                    (if @rl-waiting
+                                      (reset! rl-probe-sent true)
+                                      (push-ping! @total-written false)))
+                                  (raw-send! d))
+                              (do (.push prio-q #js {:s d :p is-ping? :w false})
+                                  (sched-drain!))))))
+                       ([d wake-ping?]
+                        (when (and (not @closed-p) (not @pending-close) (< (.-length prio-q) 64))
+                          (let [is-ping? (= d "{\"t\":\"ping\"}")]
+                            (if (= (.-length prio-q) 0)
+                              (do (when is-ping?
+                                    (if @rl-waiting
+                                      (do (reset! rl-probe-sent true)
+                                          (when wake-ping? (reset! wake-ping-written true)))
+                                      (do (push-ping! @total-written wake-ping?)
+                                          (when wake-ping? (reset! wake-ping-written true)))))
+                                  (raw-send! d))
+                              (do (.push prio-q #js {:s d :p is-ping? :w (boolean wake-ping?)})
+                                  (sched-drain!)))))))
+     :on-pong! (fn []
+                 (let [was-pong? @pong-supported]
+                   (reset! pong-supported true)
+                   (when-let [t @grace-tm] (js/clearTimeout t) (reset! grace-tm nil))
+                   (when (and (not was-pong?) @pong-grace-checked)
+                     (set! (.-length pending-pings) 0)
+                     (reset! acked-bytes @total-written)
+                     (reset! last-ping-target @total-written))
+                   (if @rl-waiting
+                     (let [sat? (or @wake-ping-written @rl-probe-sent)]
+                       (reset! wake-ping-written false)
+                       (when @rl-probe-sent
+                         (reset! rl-waiting false)
+                         (reset! rl-probe-sent false)
+                         (stop-rl-tm!)
+                         (set! (.-length pending-pings) 0)
+                         (reset! acked-bytes @total-written)
+                         (reset! last-ping-target @total-written)
+                         (flush!))
+                       sat?)
+                     (let [sat? (if (> (.-length pending-pings) 0)
+                                  (let [^js entry (.shift pending-pings)]
+                                    (when (> (.-t entry) @acked-bytes) (reset! acked-bytes (.-t entry)))
+                                    (or (.-w entry) @wake-ping-written))
+                                  (do (reset! acked-bytes @total-written) true))]
+                       (reset! wake-ping-written false)
+                       (flush!)
+                       sat?))))
+     :on-rate-limited! (fn []
+                         (reset! pong-supported true)
+                         (when-let [t @grace-tm] (js/clearTimeout t) (reset! grace-tm nil))
+                         (set! (.-length pending-pings) 0)
+                         (reset! acked-bytes @total-written)
+                         (reset! last-ping-target @total-written)
+                         (when-not @rl-waiting
+                           (reset! rl-waiting true)
+                           (reset! rl-probe-sent false)
+                           (sched-rl! 250)))
+     :progress-snapshot (fn []
+                          (if @pong-supported
+                            {:pong? true :val @acked-bytes}
+                            {:pong? false :val (drained-data)}))
+     :dispose! (fn []
+                 (when-not @closed-p
+                   (reset! closed-p true)
+                   (reset! pending-close false)
+                   (set! (.-length prio-q) 0)
+                   (set! (.-length data-q) 0)
+                   (set! (.-length pending-pings) 0)
+                   (reset! data-head 0)
+                   (reset! queued-data 0)
+                   (reset! rl-waiting false)
+                   (reset! rl-probe-sent false)
+                   (stop-tms!)))
+     :close! (fn []
+               (when-not @closed-p
+                 (loop []
+                   (when (> (.-length prio-q) 0)
+                     (let [^js p (.shift prio-q)]
+                       (when (try (raw-send! (.-s p)) true (catch :default _ false))
+                         (recur)))))
+                 (reset! closed-p true)
+                 (reset! pending-close false)
+                 (set! (.-length prio-q) 0)
+                 (set! (.-length data-q) 0)
+                 (set! (.-length pending-pings) 0)
+                 (reset! data-head 0)
+                 (reset! queued-data 0)
+                 (reset! rl-waiting false)
+                 (reset! rl-probe-sent false)
+                 (stop-tms!)
+                 (raw-close!)))
+     :terminate! (fn []
+                   (reset! closed-p true)
+                   (reset! pending-close false)
+                   (set! (.-length prio-q) 0)
+                   (set! (.-length data-q) 0)
+                   (set! (.-length pending-pings) 0)
+                   (reset! data-head 0)
+                   (reset! queued-data 0)
+                   (reset! rl-waiting false)
+                   (reset! rl-probe-sent false)
+                   (stop-tms!)
+                   (raw-terminate!))
+     :on-close-fn (atom nil)}))
+
 (defn join-room [{:keys [ws-url endpoints config secret peer-id identity ip-privacy has-turn? limits cover-traffic host-header origin-header proxy allow-proxy-with-rtc? rtc-factory allows-direct? revocations pinned-roots auto-reconnect max-reconnect-delay-ms ping-timeout-ms wake-probe-timeout-ms]
                   :or {auto-reconnect true max-reconnect-delay-ms 30000 ping-timeout-ms 12000 wake-probe-timeout-ms 3500}}]
   (let [out (chan 1)
@@ -1512,23 +1789,47 @@
                                        new-deadline (+ now timeout-ms)
                                        _ (when wake-probe? (swap! wake-probe-active conj idx))
                                        existing (get @ping-deadlines idx)]
-                                   (when (or (nil? existing) (< new-deadline existing))
-                                     (swap! ping-deadlines assoc idx new-deadline)
-                                     (when-let [old-tm (get @probe-timers idx)]
-                                       (js/clearTimeout old-tm))
-                                     (let [tm (js/setTimeout
-                                               (fn []
-                                                 (swap! probe-timers dissoc idx)
-                                                 (when (and (not @closed?)
-                                                            (= (get @open-sockets idx) sock-obj)
-                                                            (contains? @ping-deadlines idx))
-                                                   (let [was-wake? (contains? @wake-probe-active idx)]
-                                                     (clear-ping-state! idx)
-                                                     (when-let [f @on-ep-close-ref]
-                                                       (f idx sock-obj true was-wake?)))))
-                                               timeout-ms)]
-                                       (when (and tm (.-unref tm)) (.unref tm))
-                                       (swap! probe-timers assoc idx tm)))))
+                                   (when (or (nil? existing) (< new-deadline (:deadline existing)))
+                                       (let [armed-at (or (:armed-at existing) now)
+                                             base (or (:baseline existing)
+                                                      ((:progress-snapshot sock-obj)))
+                                             entry {:armed-at armed-at
+                                                    :deadline new-deadline
+                                                    :window-ms timeout-ms
+                                                    :baseline base}]
+                                         (swap! ping-deadlines assoc idx entry)
+                                         (when-let [old-tm (get @probe-timers idx)]
+                                           (js/clearTimeout old-tm))
+                                         (letfn [(schedule! [wait-ms]
+                                                   (let [tm (js/setTimeout
+                                                             (fn []
+                                                               (swap! probe-timers dissoc idx)
+                                                               (when-let [cur (get @ping-deadlines idx)]
+                                                                 (when (and (not @closed?)
+                                                                            (= (get @open-sockets idx) sock-obj))
+                                                                   (let [now2 (js/Date.now)
+                                                                         elapsed (- now2 (:armed-at cur))
+                                                                         cur-prog ((:progress-snapshot sock-obj))
+                                                                         base-prog (:baseline cur)
+                                                                         max-ext 30000
+                                                                         prog? (if (not= (:pong? cur-prog) (:pong? base-prog))
+                                                                                 (< elapsed max-ext)
+                                                                                 (> (:val cur-prog) (:val base-prog)))]
+                                                                     (if (and prog? (< elapsed max-ext))
+                                                                       (let [next-wait (min (:window-ms cur) (- max-ext elapsed))]
+                                                                         (swap! ping-deadlines assoc idx
+                                                                                (assoc cur
+                                                                                       :baseline cur-prog
+                                                                                       :deadline (+ now2 next-wait)))
+                                                                         (schedule! next-wait))
+                                                                       (let [was-wake? (contains? @wake-probe-active idx)]
+                                                                         (clear-ping-state! idx)
+                                                                         (when-let [f @on-ep-close-ref]
+                                                                           (f idx sock-obj true was-wake?))))))))
+                                                             wait-ms)]
+                                                     (when (and tm (.-unref tm)) (.unref tm))
+                                                     (swap! probe-timers assoc idx tm)))]
+                                           (schedule! timeout-ms))))))
             on-msg (fn [idx sock-obj raw-text]
                      (when (and (not @closed?) (= (get @open-sockets idx) sock-obj))
                        (try
@@ -1537,13 +1838,19 @@
                              (let [kind (or (get msg "t") (get msg "type"))
                                    rate-limited-err? (and (= kind "error")
                                                           (#{"rate-limited" "app-rate-limited"} (get msg "code")))]
-                               (when (or (not (contains? @wake-probe-active idx))
-                                         (= kind "pong")
-                                         rate-limited-err?)
-                                 (clear-ping-state! idx))
-                               (case kind
-                               "pong" (swap! reconnect-attempts assoc idx 0)
-                               "error" (let [code (or (get msg "code") "unknown")
+                               (if (= kind "pong")
+                                 (let [sat? ((:on-pong! sock-obj))]
+                                   (when (or sat? (not (contains? @wake-probe-active idx)))
+                                     (clear-ping-state! idx))
+                                   (swap! reconnect-attempts assoc idx 0))
+                                 (do
+                                   (if rate-limited-err?
+                                     (do ((:on-rate-limited! sock-obj))
+                                         (clear-ping-state! idx))
+                                     (when-not (contains? @wake-probe-active idx)
+                                       (clear-ping-state! idx)))
+                                   (case kind
+                                     "error" (let [code (or (get msg "code") "unknown")
                                              emsg (get msg "message")]
                                          (if (contains? fatal-relay-error-codes code)
                                            (do
@@ -1573,13 +1880,13 @@
                                              (when (string? p)
                                                (swap! endpoint-rosters update idx (fn [cur] (vec (remove #{p} (or cur [])))))
                                                (handle-feed! {"type" "roster_update" "peers" (union-endpoint-rosters @endpoint-rosters pid)})))
-                               "signal" (let [from (get msg "from")
-                                              has-pl? (contains? msg "payload")
-                                              pl (get msg "payload")]
-                                          (when (and (string? from) has-pl?)
-                                            (let [pl-str (if (string? pl) pl (.stringify js/JSON (clj->js pl)))]
-                                              (handle-feed! {"type" "ws_signal" "from" from "payload" pl-str}))))
-                               nil))))
+                                                              "signal" (let [from (get msg "from")
+                                                                             has-pl? (contains? msg "payload")
+                                                                             pl (get msg "payload")]
+                                                                         (when (and (string? from) has-pl?)
+                                                                           (let [pl-str (if (string? pl) pl (.stringify js/JSON (clj->js pl)))]
+                                                                             (handle-feed! {"type" "ws_signal" "from" from "payload" pl-str}))))
+                                                              nil))))))
                          (catch :default _ nil))))
             schedule-reconnect-fn (atom nil)
             alloc-connect-gen! (fn [idx]
@@ -1604,10 +1911,11 @@
                                                                               :handshakeTimeout 10000}
                                                                        sock (assoc :createConnection (fn [] sock))))
                                                        ^js ws (WS. ep-url opts)
-                                                       sock-obj {:send! (fn [d] (.send ws d))
-                                                                 :close! (fn [] (.close ws))
-                                                                 :terminate! (fn [] (try (.terminate ws) (catch :default _ (try (.close ws) (catch :default _ nil)))))
-                                                                 :on-close-fn (atom nil)}
+                                                       sock-obj (make-paced-sock
+                                                                  (fn [d] (.send ws d))
+                                                                  (fn [] (let [v (.-bufferedAmount ws)] (if (number? v) v 0)))
+                                                                  (fn [] (.close ws))
+                                                                  (fn [] (try (.terminate ws) (catch :default _ (try (.close ws) (catch :default _ nil))))))
                                                        opened? (atom false)
                                                        failed? (atom false)
                                                        fail-once! (fn [msg]
@@ -1654,10 +1962,11 @@
                                     (on-fail-cb idx gen (or (.-message e) (str e)))))))
                             (try
                               (let [^js ws (js/WebSocket. (:ws-url ep))
-                                    sock-obj {:send! (fn [d] (.send ws d))
-                                              :close! (fn [] (.close ws))
-                                              :terminate! (fn [] (try (.close ws) (catch :default _ nil)))
-                                              :on-close-fn (atom nil)}
+                                    sock-obj (make-paced-sock
+                                               (fn [d] (.send ws d))
+                                               (fn [] (let [v (.-bufferedAmount ws)] (if (number? v) v 0)))
+                                               (fn [] (.close ws))
+                                               (fn [] (try (.close ws) (catch :default _ nil))))
                                     opened? (atom false)
                                     failed? (atom false)
                                     fail-once! (fn [msg]
@@ -1692,8 +2001,11 @@
                              (clear-ping-state! idx)
                              (swap! open-sockets dissoc idx)
                              (swap! socket-opened-at dissoc idx)
-                             (when abort?
-                               (try ((:terminate! sock-obj)) (catch :default _ nil)))
+                             (try
+                               (if abort?
+                                 ((:terminate! sock-obj))
+                                 ((:dispose! sock-obj)))
+                               (catch :default _ nil))
                              (when (contains? @endpoint-rosters idx)
                                (swap! endpoint-rosters dissoc idx)
                                (handle-feed! {"type" "roster_update" "peers" (union-endpoint-rosters @endpoint-rosters pid)}))
@@ -1736,6 +2048,7 @@
                                                           (swap! socket-opened-at assoc i (js/Date.now))
                                                           (swap! connecting-eps disj i)
                                                           (try ((:send! sock-obj) (w/json-str {"t" "join" "room" room-id "peer" pid}))
+                                                               ((:send-priority! sock-obj) "{\"t\":\"ping\"}" false)
                                                                (catch :default _ nil))
                                                           (emit-joined-status!)
                                                           (put! done-ch :ok) (close! done-ch))))
@@ -1835,7 +2148,7 @@
                                          (when-let [opened (get @socket-opened-at idx)]
                                            (when (>= (- now opened) 10000)
                                              (swap! reconnect-attempts assoc idx 0)))
-                                         (try ((:send! s) pf)
+                                         (try ((:send-priority! s) pf true)
                                               (arm-ping-deadline! idx s true)
                                               (catch :default _ (on-ep-close idx s true true)))))
                                      (doseq [idx (range (count resolved-eps))]
@@ -1917,7 +2230,7 @@
                                   (reset! peer-pc-gens {})
                                   (let [leave-frame (w/json-str {"t" "leave"})]
                                     (doseq [[_ sock] @open-sockets]
-                                      (try ((:send! sock) leave-frame) (catch :default _ nil))
+                                      (try ((:send-priority! sock) leave-frame) (catch :default _ nil))
                                       (try ((:close! sock)) (catch :default _ nil))))
                                   (reset! open-sockets {})
                                   (reset! endpoint-rosters {})
@@ -1948,7 +2261,7 @@
                                                               (when-let [opened (get @socket-opened-at idx)]
                                                                 (when (>= (- now opened) 10000)
                                                                   (swap! reconnect-attempts assoc idx 0)))
-                                                              (try ((:send! s) pf)
+                                                              (try ((:send-priority! s) pf false)
                                                                    (arm-ping-deadline! idx s false)
                                                                    (catch :default _ (on-ep-close idx s true false))))))
                                                        (min 20000 (* 2 eff-ping-timeout-ms)))]
@@ -1993,6 +2306,7 @@
                                 (swap! open-sockets assoc idx sock-obj)
                                 (swap! socket-opened-at assoc idx (js/Date.now))
                                 (try ((:send! sock-obj) (w/json-str {"t" "join" "room" room-id "peer" pid}))
+                                                               ((:send-priority! sock-obj) "{\"t\":\"ping\"}" false)
                                      (catch :default _ nil))))
                             (when-not @finished?
                               (cond
